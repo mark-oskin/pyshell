@@ -103,35 +103,39 @@ def main() -> int:
     no_rc = False
     cmd_c = None
     script_path = None
+    script_args: list[str] = []
+    options_done = False
     i = 0
     while i < len(argv):
         a = argv[i]
-        if a in ("--help", "-h"):
-            _print_usage()
-            return 0
-        if a in ("--version", "-v"):
-            print(__version__)
-            return 0
-        if a == "--no-rc":
-            no_rc = True
-            i += 1
-            continue
-        if a == "--":
-            # End of options: everything after is a script path.
-            i += 1
-            continue
-        if a == "-c":
-            if i + 1 >= len(argv):
-                print("pyshell: -c requires an argument", file=sys.stderr)
+        if not options_done:
+            if a == "--":
+                # End of options: everything after is positional.
+                options_done = True
+                i += 1
+                continue
+            if a in ("--help", "-h"):
+                _print_usage()
+                return 0
+            if a in ("--version", "-v"):
+                print(__version__)
+                return 0
+            if a == "--no-rc":
+                no_rc = True
+                i += 1
+                continue
+            if a == "-c":
+                if i + 1 >= len(argv):
+                    print("pyshell: -c requires an argument", file=sys.stderr)
+                    return 1
+                cmd_c = argv[i + 1]
+                i += 2
+                continue
+            if a.startswith("-"):
+                print(f"pyshell: unknown option: {a}", file=sys.stderr)
                 return 1
-            cmd_c = argv[i + 1]
-            i += 2
-            continue
-        if a.startswith("-"):
-            print(f"pyshell: unknown option: {a}", file=sys.stderr)
-            return 1
         script_path = a
-        i += 1
+        script_args = argv[i + 1 :]
         break
     if cmd_c:
         shell = Shell()
@@ -150,7 +154,7 @@ def main() -> int:
             return 1
         return shell.executor._last_exit_code
     if script_path:
-        return run_script(script_path)
+        return run_script(script_path, script_args)
     shell = Shell()
     return shell.run(run_rc=not no_rc)
 
@@ -251,11 +255,14 @@ def _print_usage() -> None:
     print("  In the shell: help for builtins; help prompt, help quoting, help windows for docs.")
 
 
-def run_script(path: str) -> int:
+def run_script(path: str, script_args: list[str] | None = None) -> int:
     """Execute a pyshell script file in a new Shell.
 
     Args:
         path: Path to script file.
+        script_args: Arguments after the script path, exposed to the script
+            as ``sys.argv[1:]`` (like a Python script); ``sys.argv`` is
+            restored afterwards.
 
     Returns:
         Exit code (0 on success; 127 on read error).
@@ -272,17 +279,23 @@ def run_script(path: str) -> int:
     shell.executor.set_source_callback(shell._run_file_in_current_shell)
     shell.executor.set_shell_helper(ShellHelper(shell))
     exit_code: int | None = None  # None until an explicit exit() is seen
-    for line in shell._iter_script_lines(content):
-        try:
-            result = shell._eval(line)
-            if result is not None and result != "":
-                print(result)
-        except SystemExit as e:
-            exit_code = e.code if isinstance(e.code, int) else 0
-            break
-        except Exception as e:
-            print(f"Error: {e}", file=sys.stderr)
-            exit_code = 1
+    old_argv = list(sys.argv)
+    if script_args is not None:
+        sys.argv = [path] + list(script_args)
+    try:
+        for line in shell._iter_script_lines(content):
+            try:
+                result = shell._eval(line)
+                if result is not None and result != "":
+                    print(result)
+            except SystemExit as e:
+                exit_code = e.code if isinstance(e.code, int) else 0
+                break
+            except Exception as e:
+                print(f"Error: {e}", file=sys.stderr)
+                exit_code = 1
+    finally:
+        sys.argv = old_argv
     if exit_code is None:
         # No explicit exit(): report the last command's status. An explicit
         # exit(0) wins even when earlier commands failed.

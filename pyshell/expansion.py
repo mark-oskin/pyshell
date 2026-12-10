@@ -28,10 +28,14 @@ def _mask_of(item: Any, text: str) -> str:
 
 
 def expand_vars_in_string(s: str, env: dict[str, Any]) -> str:
-    """Replace $VAR and ${VAR} with values from env.
+    """Replace $VAR, ${VAR}, and $? with values from env.
+
+    $? expands to the shell's last exit code (the "last_exit_code" entry of
+    env, which the executor's namespace always carries); a plain env dict
+    without that key expands $? to empty.
 
     Args:
-        s: String possibly containing $VAR or ${VAR}.
+        s: String possibly containing $VAR, ${VAR}, or $?.
         env: Dict used for lookup; falls back to os.environ for missing keys.
 
     Returns:
@@ -58,6 +62,12 @@ def _expand_vars_masked(s: str, env: dict[str, Any], mask: str) -> str:
                     result.append(str(env.get(key, os.environ.get(key, ""))))
                     i = end + 1
                     continue
+            elif s[i + 1] == "?":
+                # bash-style $? : the shell's last exit code.
+                code = env.get("last_exit_code")
+                result.append(str(code) if code is not None else "")
+                i += 2
+                continue
             elif s[i + 1].isalnum() or s[i + 1] == "_":
                 j = i + 1
                 while j < n and (s[j].isalnum() or s[j] == "_"):

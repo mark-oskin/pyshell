@@ -565,6 +565,60 @@ class TestBackgroundPipeline(unittest.TestCase):
         self.assertEqual(ex._last_exit_code, 0)
 
 
+class TestLsFlags(unittest.TestCase):
+    """ls long options are matched as whole words, not per-character."""
+
+    def test_help_returns_usage(self):
+        out = run_ls_dir(["ls", "--help"])
+        self.assertIn("Usage:", out)
+        self.assertIn("--all", out)
+
+    def test_unknown_long_option_warns_and_lists(self):
+        from contextlib import redirect_stderr
+
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "f.txt"), "w").close()
+            start = os.getcwd()
+            try:
+                os.chdir(d)
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    out = run_ls_dir(["ls", "--bogus"])
+                self.assertIn("unrecognized option", err.getvalue())
+                self.assertIn("f.txt", out)
+            finally:
+                os.chdir(start)
+
+    def test_all_does_not_enable_long_format(self):
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "f.txt"), "w").close()
+            start = os.getcwd()
+            try:
+                os.chdir(d)
+                out = run_ls_dir(["ls", "--all"])
+                self.assertIn("f.txt", out)
+                for line in out.splitlines():
+                    self.assertFalse(
+                        line.startswith(("d ", "- ")),
+                        f"--all should not produce long-format lines: {line!r}",
+                    )
+            finally:
+                os.chdir(start)
+
+    def test_combined_short_flags(self):
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "f.txt"), "w").close()
+            start = os.getcwd()
+            try:
+                os.chdir(d)
+                out = run_ls_dir(["ls", "-a"])
+                self.assertIn("f.txt", out)
+                out = run_ls_dir(["ls", "-la"])
+                self.assertTrue(out.splitlines()[0].startswith("- "), out)
+            finally:
+                os.chdir(start)
+
+
 class TestJobStatusMultiProc(unittest.TestCase):
     """A pipeline job's status reflects all its stages."""
 
@@ -640,22 +694,6 @@ class TestRedirectsMisc(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {"cd": "not-a-function"}):
             ns = ex._get_namespace()
             self.assertTrue(callable(ns["cd"]))
-
-    def test_ls_all_does_not_enable_long_format(self):
-        with tempfile.TemporaryDirectory() as d:
-            open(os.path.join(d, "f.txt"), "w").close()
-            start = os.getcwd()
-            try:
-                os.chdir(d)
-                out = run_ls_dir(["ls", "--all"])
-                self.assertIn("f.txt", out)
-                for line in out.splitlines():
-                    self.assertFalse(
-                        line.startswith(("d ", "- ")),
-                        f"--all should not produce long-format lines: {line!r}",
-                    )
-            finally:
-                os.chdir(start)
 
 
 class TestPipelineRedirects(unittest.TestCase):

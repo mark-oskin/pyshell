@@ -18,9 +18,9 @@ Quick index of modules and functions for navigation and tooling. Use “Search i
 
 | Function | Description |
 |----------|-------------|
-| **main()** → int | Parse argv; run interactive REPL, script, or `-c` command. Returns exit code. |
+| **main()** → int | Parse argv; run interactive REPL, script (extra args → `sys.argv[1:]`), or `-c` command. Returns exit code. |
 | **_print_usage()** → None | Print usage and options to stdout. |
-| **run_script(path)** → int | Execute a pyshell script file. Returns exit code. |
+| **run_script(path, script_args=None)** → int | Execute a pyshell script file; script_args are exposed as sys.argv[1:] (restored afterwards). Returns exit code. |
 
 ### Class: ShellHelper
 
@@ -232,7 +232,7 @@ Command PATH resolution lives in **pyshell.command_resolve** (see below).
 
 | Function | Description |
 |----------|-------------|
-| **expand_vars_in_string(s, env)** → str | Replace $VAR and ${VAR} from env. |
+| **expand_vars_in_string(s, env)** → str | Replace $VAR, ${VAR}, and $? (env["last_exit_code"]) from env. |
 | **expand_tilde(s)** → str | Expand ~ and ~user to home path. |
 | **expand_glob_argv(argv)** → list[str] | Expand tokens containing *, ?, ** to paths. |
 | **expand_command_argv(argv, env)** → list[str] | Quote-aware expansion of command words: single-quoted literal; double-quoted vars only; unquoted vars, tilde, then glob. Backslash-escaped characters (Word.esc) are never expanded or globbed. |

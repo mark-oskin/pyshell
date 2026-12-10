@@ -75,8 +75,9 @@ Examples:
   • Double quotes ("...") allow $VAR / ${VAR} expansion but not globs or ~.
   • Backslash (\\) escapes the next character outside single quotes
     (including newline for line continuation); \\$ and \\~ stay literal.
-  • After splitting, $VAR and ${VAR} are expanded per the rules above;
-    ~ and ~user expand to home directories in unquoted words.
+  • After splitting, $VAR, ${VAR}, and $? (the last exit code) are
+    expanded per the rules above; ~ and ~user expand to home directories
+    in unquoted words.
   • Redirect paths and here-strings (<<<) also get expansion (quote-aware).
   • A # that starts a word begins a comment; the rest of the line is ignored.""",
     "multiline": """Multiline input at the REPL:
@@ -294,13 +295,21 @@ def run_ls_dir(argv: list[str]) -> str:
     i = 0
     while i < len(args):
         a = args[i]
-        if a.startswith("-"):
-            if a in ("--all", "-all"):
-                # Handle before the per-char loop so the "l" in "--all"
-                # does not also enable long format.
+        if a.startswith("--"):
+            # Long options are matched as whole words: the "l" in "--all"
+            # or "--help" must not enable long format via the char loop.
+            if a == "--all":
                 show_all = True
-                i += 1
-                continue
+            elif a == "--help":
+                return (
+                    "Usage: ls [path...] [-l] [-a] [-1] [--all]\n"
+                    "  -l long format, -a include dotfiles, -1 one entry per line."
+                )
+            else:
+                print(f"ls: unrecognized option '{a}'", file=sys.stderr)
+            i += 1
+            continue
+        if a.startswith("-") and a != "-":
             for c in a[1:]:
                 if c == "l":
                     long_fmt = True
@@ -309,9 +318,9 @@ def run_ls_dir(argv: list[str]) -> str:
                 elif c == "1":
                     one_per_line = True
             i += 1
-        else:
-            paths.append(a)
-            i += 1
+            continue
+        paths.append(a)
+        i += 1
     if not paths:
         paths = ["."]
     # When path args were split by the shell (e.g. "ls My Folder" unquoted), join them

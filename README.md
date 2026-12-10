@@ -17,7 +17,7 @@ A command-line shell written in Python with **Python-like syntax**. Use Python e
 - **Sequential commands**: `cmd1; cmd2` runs each segment in order, each with its own redirects and background flag; the exit code is the last segment's. A `#` that starts a word begins a comment — operators inside it are ignored (bash-style).
 - **Custom prompt**: `prompt(">>> ")` or `prompt("{base} $ ")`; placeholders: `{cwd}`, `{base}`, `{user}`, `{hostname}`, `{time}`, `{exit}`, `{jobs}` (see [Prompt placeholders](#prompt-placeholders)).
 - **Tab completion**: Commands (builtins + PATH), filenames, and variables.
-- **Pipelines**: `cmd1 | cmd2` (e.g. `pwd | cat`). Stages that are valid Python run in the REPL namespace with prior stdout on `sys.stdin` (e.g. `cat file | for line in sys.stdin: ...`). **Python scripts on PATH**: if `program` is not found but `program.py` is, pyshell runs it (``program.`` also resolves to ``program.py``). **History** (persistent in `~/.pyshell_history`) and **last exit code** (`last_exit_code`). **Scripts**: `pyshell script.psh`.
+- **Pipelines**: `cmd1 | cmd2` (e.g. `pwd | cat`). Stages that are valid Python run in the REPL namespace with prior stdout on `sys.stdin` (e.g. `cat file | for line in sys.stdin: ...`). **Python scripts on PATH**: if `program` is not found but `program.py` is, pyshell runs it (``program.`` also resolves to ``program.py``). **History** (persistent in `~/.pyshell_history`) and **last exit code** (`last_exit_code`, also `$?`). **Scripts**: `pyshell script.psh` (extra arguments are available to the script as `sys.argv[1:]`).
 - **Startup config**: Put commands or Python in `~/.pyshellrc` or `./.pyshellrc`; they run automatically when the REPL starts.
 - **Glob expansion**: Command arguments like `*.py` or `src/**/*.py` are expanded to matching paths.
 - **~ expansion**: `~` and `~user` in command arguments expand to home directories (e.g. `cd ~`, `cat ~/.pyshellrc`).
@@ -252,7 +252,7 @@ Examples: `prompt("{user}@{hostname} {base} $ ")`, `prompt("[{time}] >>> ")`.
 - **Single quotes** (`'...'`) group words into one argument and make everything inside **literal** — no `$VAR`, `~`, or glob expansion (e.g. `awk '{print $1}'`).
 - **Double quotes** (`"..."`) group words and allow `$VAR` / `${VAR}` expansion, but not globs or `~`.
 - **Backslash** (`\`) escapes the next character outside single quotes (including newline for line continuation); `\$` and `\~` stay literal, and `hello\ world` is one argument.
-- **Expansion**: After splitting the line, `$VAR` and `${VAR}` are replaced from the environment, and `~` / `~user` expand to home directories — per the quoting rules above. This applies to command arguments and to redirect paths (including here-strings).
+- **Expansion**: After splitting the line, `$VAR`, `${VAR}`, and `$?` (the last exit code) are replaced from the environment, and `~` / `~user` expand to home directories — per the quoting rules above. This applies to command arguments and to redirect paths (including here-strings).
 - **Comments**: A `#` that starts a word begins a comment; the rest of the line is ignored (as in bash).
 - In the shell, run `help quoting` or `help('quoting')` for a short reference.
 

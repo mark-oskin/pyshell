@@ -1028,6 +1028,71 @@ class TestFinishedJobPruning(unittest.TestCase):
         self.assertEqual(shell.executor._jobs, [])
 
 
+class TestScriptArguments(unittest.TestCase):
+    """`pyshell script.psh a b` exposes the extra args as sys.argv[1:]."""
+
+    def _write(self, content):
+        f = tempfile.NamedTemporaryFile(mode="w", suffix=".psh", delete=False)
+        f.write(content)
+        f.close()
+        return f.name
+
+    def test_argv_exposed_and_restored(self):
+        import sys
+
+        path = self._write("import sys\nprint(sys.argv[1])\nprint(sys.argv[2])\n")
+        try:
+            old = list(sys.argv)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = run_script(path, ["a", "b"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.getvalue().split(), ["a", "b"])
+            self.assertEqual(sys.argv, old)
+        finally:
+            os.unlink(path)
+
+    def test_main_passes_script_args(self):
+        path = self._write("import sys\nprint(len(sys.argv))\n")
+        try:
+            with unittest.mock.patch("sys.argv", ["pyshell", path, "x", "y"]):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    code = main()
+            self.assertEqual(code, 0)
+            self.assertEqual(out.getvalue().strip(), "3")
+        finally:
+            os.unlink(path)
+
+    def test_double_dash_ends_options(self):
+        with unittest.mock.patch("sys.argv", ["pyshell", "--", "--version"]):
+            code = main()
+        self.assertEqual(code, 127)  # "--version" is treated as a script path
+
+
+class TestExitCodeExpansionE2E(unittest.TestCase):
+    """$? expands to the last exit code at the shell level."""
+
+    def test_dollar_question_after_false(self):
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        shell._eval("false")
+        out, code = shell._run_and_capture("echo $?")
+        self.assertEqual(out.strip(), "1")
+        shell._eval("true")
+        out, code = shell._run_and_capture("echo $?")
+        self.assertEqual(out.strip(), "0")
+
+    def test_dollar_question_after_run_builtin(self):
+        import sys as _sys
+
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        shell._eval(f'run("{_sys.executable}", "-c", "import sys; sys.exit(5)")')
+        out, code = shell._run_and_capture("echo $?")
+        self.assertEqual(out.strip(), "5")
+
+
 class TestConsecutiveBlocks(unittest.TestCase):
     """A pushed-back line that is itself a block header still gets its body."""
 

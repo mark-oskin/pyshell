@@ -76,6 +76,24 @@ class TestExpandRedirectPath(unittest.TestCase):
         self.assertIsNone(expand_redirect_path(None, {}))
 
 
+class TestExitCodeExpansion(unittest.TestCase):
+    """$? expands to the shell's last exit code."""
+
+    def test_dollar_question(self):
+        env = {"last_exit_code": 3}
+        self.assertEqual(expand_vars_in_string("$?", env), "3")
+        self.assertEqual(expand_vars_in_string("a$?b", env), "a3b")
+        self.assertEqual(expand_vars_in_string("$?", {}), "")
+
+    def test_quoted_dollar_question(self):
+        from pyshell.tokenizer import tokenize
+
+        env = {"last_exit_code": 1}
+        self.assertEqual(expand_command_argv(tokenize("echo $?"), env), ["echo", "1"])
+        self.assertEqual(expand_command_argv(tokenize("echo '$?'"), env), ["echo", "$?"])
+        self.assertEqual(expand_command_argv(tokenize('echo "$?"'), env), ["echo", "1"])
+
+
 class TestQuoteAwareExpansion(unittest.TestCase):
     """Expansion honors the tokenizer's quote context."""
 

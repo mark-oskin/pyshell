@@ -119,7 +119,7 @@ Consequences: `total` (a variable) → Python; `ls -la` → command; `a + b` →
 - **main()**: Parses argv for `-c`, `-h`, `--no-rc`, `-v`, script path. Creates **Shell**, wires callbacks (exit, history, source, shell helper), then either runs `-c` command, script file, or **Shell.run()**. `python -m pyshell` propagates main()'s exit code (`__main__` raises `SystemExit`).
 - **Shell.run**: Runs **Shell._run_startup_config** (`.pyshellrc` from cwd or home); prints banner; loads history; runs main loop; saves history on exit.
 - **Shell._run_file_in_current_shell** (used by source/.): Runs file in same namespace via **_iter_script_lines**; used for `.pyshellrc` and `source file`.
-- **run_script**: Same iterator in a fresh Shell; an explicit `exit(code)` wins over the last command's status (no explicit exit → report `_last_exit_code`).
+- **run_script**: Same iterator in a fresh Shell; an explicit `exit(code)` wins over the last command's status (no explicit exit → report `_last_exit_code`). Extra CLI args after the script path are exposed to the script as `sys.argv[1:]` (restored afterwards).
 
 ---
 
