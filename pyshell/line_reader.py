@@ -158,27 +158,3 @@ def _test_edit_loop(
             pos += 1
 
 
-# Backwards-compatible aliases used in tests/docs.
-def redraw_line(prompt: str, line: str, pos: int, *, display_rows: int = 1) -> int:
-    sys.stdout.write("\r" + " " * (len(prompt) + len(line) + 4) + "\r" + prompt + line)
-    sys.stdout.flush()
-    return 1
-
-
-def render_multiline(prompt: str, line: str) -> str:
-    indent = " " * len(prompt)
-    out = [prompt]
-    for ch in line:
-        if ch == "\n":
-            out.append("\n" + indent)
-        else:
-            out.append(ch)
-    return "".join(out)
-
-
-def rendered_cursor_index(prompt: str, line: str, pos: int) -> int:
-    return len(render_multiline(prompt, line[:pos]))
-
-
-def display_row_count(prompt: str, line: str) -> int:
-    return line.count("\n") + 1

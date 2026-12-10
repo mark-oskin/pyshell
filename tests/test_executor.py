@@ -65,7 +65,9 @@ class TestRunBuiltinCommand(unittest.TestCase):
         tmpdir = tempfile.gettempdir()
         try:
             run_builtin_command("cd", [tmpdir])
-            self.assertEqual(os.getcwd(), tmpdir)
+            # Compare resolved paths: on macOS the temp dir is often behind a
+            # symlink (/var -> /private/var) and os.getcwd() returns the real path.
+            self.assertEqual(os.path.realpath(os.getcwd()), os.path.realpath(tmpdir))
         finally:
             os.chdir(start)
 
@@ -75,7 +77,7 @@ class TestRunBuiltinCommand(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="pyshell test ") as tmpdir:
             try:
                 run_builtin_command("cd", tmpdir.split())
-                self.assertEqual(os.getcwd(), tmpdir)
+                self.assertEqual(os.path.realpath(os.getcwd()), os.path.realpath(tmpdir))
             finally:
                 os.chdir(start)
 
@@ -453,11 +455,12 @@ class TestDirectoryStack(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             try:
                 ex.run_command(["pushd", d])
-                self.assertEqual(os.getcwd(), d)
+                # Resolve symlinks on both sides (macOS: /var -> /private/var).
+                self.assertEqual(os.path.realpath(os.getcwd()), os.path.realpath(d))
                 self.assertEqual(len(ex._dir_stack), 1)
                 self.assertEqual(ex._dir_stack[0], start)
                 result = ex.run_command(["dirs"])
-                self.assertIn(d, result)
+                self.assertIn(os.path.realpath(d), result)
                 self.assertIn(start, result)
                 ex.run_command(["popd"])
                 self.assertEqual(os.getcwd(), start)
@@ -465,6 +468,120 @@ class TestDirectoryStack(unittest.TestCase):
             finally:
                 if os.getcwd() != start:
                     os.chdir(start)
+
+
+class TestRedirectOrdering(unittest.TestCase):
+    """2>&1 and stdout redirects honor bash ordering semantics."""
+
+    def _run_writing_both(self, ex, redirects, path):
+        py = sys.executable
+        code = "import sys; sys.stdout.write('O'); sys.stderr.write('E')"
+        ex.run_command([py, "-c", code], redirects=redirects)
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+
+    def test_stdout_then_dup_sends_both_to_file(self):
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
+            path = f.name
+        try:
+            content = self._run_writing_both(ex, [(">", path), ("2>&1", None)], path)
+            self.assertEqual(content.strip(), "OE")
+        finally:
+            os.unlink(path)
+
+    def test_dup_then_stdout_sends_only_stdout_to_file(self):
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
+            path = f.name
+        try:
+            # "2>&1 > f": stderr goes to the terminal, stdout to f.
+            content = self._run_writing_both(ex, [("2>&1", None), (">", path)], path)
+            self.assertEqual(content.strip(), "O")
+        finally:
+            os.unlink(path)
+
+
+class TestBackgroundPipeline(unittest.TestCase):
+    """A background pipeline runs as one job holding every stage."""
+
+    def test_pipeline_background_job(self):
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        py = sys.executable
+        out = io.StringIO()
+        with redirect_stdout(out):
+            ex.run_pipeline(
+                [
+                    [py, "-c", "print('a')"],
+                    [py, "-c", "import sys; sys.stdin.read()"],
+                ],
+                background=True,
+            )
+        self.assertEqual(len(ex._jobs), 1)
+        job = ex._jobs[0]
+        self.assertEqual(len(job["procs"]), 2)
+        self.assertEqual(ex._last_exit_code, 0)
+        self.assertIn("[1]", out.getvalue())  # job announcement
+        ex.run_command(["fg"])
+        self.assertEqual(ex._jobs, [])
+
+    def test_python_stage_background_warns_and_runs_foreground(self):
+        from contextlib import redirect_stderr
+
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            ex.run_pipeline(
+                [["pwd"], ["for", "f", "in", "sys.stdin:"]],
+                background=True,
+                segment_sources=["pwd", "for f in sys.stdin:\n    print(f)"],
+            )
+        self.assertIn("warning", err.getvalue().lower())
+        self.assertEqual(ex._jobs, [])
+        self.assertEqual(ex._last_exit_code, 0)
+
+
+class TestRedirectsMisc(unittest.TestCase):
+    """Small redirect/ls/namespace fixes."""
+
+    def test_exit_non_numeric(self):
+        from contextlib import redirect_stderr
+
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                ex.run_command(["exit", "abc"])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("numeric argument required", err.getvalue())
+
+    def test_env_var_does_not_shadow_builtin(self):
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        with unittest.mock.patch.dict(os.environ, {"cd": "not-a-function"}):
+            ns = ex._get_namespace()
+            self.assertTrue(callable(ns["cd"]))
+
+    def test_ls_all_does_not_enable_long_format(self):
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "f.txt"), "w").close()
+            start = os.getcwd()
+            try:
+                os.chdir(d)
+                out = run_ls_dir(["ls", "--all"])
+                self.assertIn("f.txt", out)
+                for line in out.splitlines():
+                    self.assertFalse(
+                        line.startswith(("d ", "- ")),
+                        f"--all should not produce long-format lines: {line!r}",
+                    )
+            finally:
+                os.chdir(start)
 
 
 class TestPipelineRedirects(unittest.TestCase):

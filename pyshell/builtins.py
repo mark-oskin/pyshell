@@ -70,13 +70,15 @@ Examples:
   prompt()   restores the default ([{base}] >>> )""",
     "quoting": """Quoting and expansion in command lines:
 
-  • Double and single quotes group words into one argument; backslash (\\)
-    escapes the next character (including newline for line continuation).
-  • After splitting, $VAR and ${VAR} are expanded in each argument from the
-    environment; ~ and ~user expand to home directories.
-  • Redirect paths and here-strings (<<<) also get $VAR and ~ expansion.
-  • Use quotes to include spaces or to protect $ and ~ when you want them
-    passed literally (e.g. in Python strings use '...' or escape as needed).""",
+  • Single quotes ('...') make everything inside literal: no $VAR, ~, or
+    glob expansion (e.g. awk '{print $1}').
+  • Double quotes ("...") allow $VAR / ${VAR} expansion but not globs or ~.
+  • Backslash (\\) escapes the next character outside single quotes
+    (including newline for line continuation); \\$ and \\~ stay literal.
+  • After splitting, $VAR and ${VAR} are expanded per the rules above;
+    ~ and ~user expand to home directories in unquoted words.
+  • Redirect paths and here-strings (<<<) also get expansion (quote-aware).
+  • A # that starts a word begins a comment; the rest of the line is ignored.""",
     "multiline": """Multiline input at the REPL:
 
   pyshell reads one logical line per command. Press Enter to submit each
@@ -291,6 +293,12 @@ def run_ls_dir(argv: list[str]) -> str:
     while i < len(args):
         a = args[i]
         if a.startswith("-"):
+            if a in ("--all", "-all"):
+                # Handle before the per-char loop so the "l" in "--all"
+                # does not also enable long format.
+                show_all = True
+                i += 1
+                continue
             for c in a[1:]:
                 if c == "l":
                     long_fmt = True
@@ -298,8 +306,6 @@ def run_ls_dir(argv: list[str]) -> str:
                     show_all = True
                 elif c == "1":
                     one_per_line = True
-            if a in ("--all", "-all"):
-                show_all = True
             i += 1
         else:
             paths.append(a)
@@ -417,8 +423,18 @@ def make_builtins(
     get_history: Callable[[], list[str]] | None = None,
     aliases: dict[str, str] | None = None,
     set_prompt: Callable[[str | None], None] | None = None,
+    set_exit_code: Callable[[int], None] | None = None,
 ) -> dict[str, Any]:
-    """Build the namespace of shell builtins (for Python execution and commands)."""
+    """Build the namespace of shell builtins (for Python execution and commands).
+
+    Args:
+        exit_callback: Invoked by exit().
+        get_history: Returns history lines for the history() builtin.
+        aliases: Alias dict shared with the executor.
+        set_prompt: Sets the REPL prompt.
+        set_exit_code: Records the exit code of run()/run_capture() so that
+            last_exit_code stays in sync (None to skip).
+    """
     _aliases = aliases if aliases is not None else {}
 
     def cd(path: str = "") -> None:
@@ -444,13 +460,20 @@ def make_builtins(
         """Run an external command. Returns exit code. E.g. run('ls', '-la')."""
         if not args:
             print("run(cmd, *args): at least one argument required", file=sys.stderr)
+            if set_exit_code:
+                set_exit_code(1)
             return 1
         result = subprocess.run(list(args), env=subprocess_env())
-        return result.returncode
+        code = result.returncode if result.returncode is not None else 0
+        if set_exit_code:
+            set_exit_code(code)
+        return code
 
     def run_capture(*args: str) -> tuple[str, str, int]:
         """Run command and return (stdout, stderr, returncode)."""
         if not args:
+            if set_exit_code:
+                set_exit_code(1)
             return ("", "run_capture(cmd, *args): at least one argument required", 1)
         r = subprocess.run(
             list(args),
@@ -458,7 +481,10 @@ def make_builtins(
             text=True,
             env=subprocess_env(),
         )
-        return (r.stdout or "", r.stderr or "", r.returncode)
+        code = r.returncode if r.returncode is not None else 0
+        if set_exit_code:
+            set_exit_code(code)
+        return (r.stdout or "", r.stderr or "", code)
 
     def history() -> list[str]:
         """Return the list of previously executed lines (command history)."""
@@ -551,7 +577,17 @@ def run_builtin_command(name: str, args: list[str]) -> str | int | None:
         return os.getcwd()
 
     if name == "exit":
-        code = int(args[0]) if args else 0
+        if not args:
+            code = 0
+        else:
+            try:
+                code = int(args[0])
+            except ValueError:
+                print(
+                    f"pyshell: exit: numeric argument required: {args[0]}",
+                    file=sys.stderr,
+                )
+                code = 2  # match bash
         raise SystemExit(code)
 
     if name == "env":

@@ -544,3 +544,381 @@ class TestCLI(unittest.TestCase):
                 code = shell.run(run_rc=False)
         m_rc.assert_not_called()
         self.assertEqual(code, 0)
+
+
+class TestPythonShellDispatch(unittest.TestCase):
+    """AST-aware dispatch: variables and expressions evaluate as Python."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+
+    def test_bare_variable_evaluates(self):
+        self.shell._eval("total = 15")
+        self.assertEqual(self.shell._eval("total"), 15)
+
+    def test_last_exit_code_in_namespace_bare(self):
+        ns = self.shell.executor._get_namespace()
+        self.assertIn("last_exit_code", ns)
+
+    def test_comparison_with_spaces(self):
+        self.shell._eval("x = 5")
+        self.assertEqual(self.shell._eval("x > 3"), True)
+
+    def test_conditional_expression_gt_not_eaten_as_redirect(self):
+        self.shell._eval("a = 1")
+        self.shell._eval("x = 1 if a > 2 else 3")
+        self.assertEqual(self.shell._eval("x"), 3)
+
+    def test_identifier_arithmetic(self):
+        self.shell._eval("a = 1")
+        self.shell._eval("b = 2")
+        self.assertEqual(self.shell._eval("a + b"), 3)
+
+    def test_builtin_command_wins_over_namespace(self):
+        """'pwd' is both a namespace name and a builtin command; the command runs."""
+        self.assertEqual(self.shell._eval("pwd"), os.getcwd())
+
+    def test_unknown_bare_name_is_name_error(self):
+        with self.assertRaises(NameError):
+            self.shell._eval("definitely_not_a_command_xyz")
+
+    def test_incomplete_block_raises_syntax_error(self):
+        with self.assertRaises(SyntaxError):
+            self.shell._eval("for i in range(3):")
+
+    def test_bare_callable_is_invoked(self):
+        self.shell.executor.run_python("def zero():\n    return 'called'", "x")
+        self.assertEqual(self.shell._eval("zero"), "called")
+
+    def test_dotted_call_with_path_argument_is_python(self):
+        """The '/' inside an argument must not make the line look like a path command."""
+        self.shell._eval("import os")
+        self.assertEqual(
+            self.shell._eval('os.path.basename("pyshell/x.py")'), "x.py"
+        )
+
+
+class TestQuotedSubstitution(unittest.TestCase):
+    """Command substitution respects quoting."""
+
+    def test_single_quote_literal(self):
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        out, code = shell._run_and_capture("echo '$(echo nope)'")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "$(echo nope)")
+
+    def test_double_quote_expands(self):
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        out, _ = shell._run_and_capture('echo "$(echo yes)"')
+        self.assertEqual(out.strip(), "yes")
+
+    def test_single_quote_dollar_var_literal(self):
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        out, _ = shell._run_and_capture("echo '$HOME'")
+        self.assertEqual(out.strip(), "$HOME")
+
+    def test_backslash_space_argument(self):
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        out, _ = shell._run_and_capture("echo hello\\ world")
+        self.assertEqual(out.strip(), "hello world")
+
+    def test_dangling_redirect_no_crash(self):
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        out, code = shell._run_and_capture("echo 2>")
+        self.assertEqual(code, 0)
+        self.assertIn("2>", out)
+        out, code = shell._run_and_capture("echo 2 >")
+        self.assertEqual(code, 0)
+        self.assertIn("2 >", out)
+
+
+class TestConditionalChainSemantics(unittest.TestCase):
+    """&& / || chains follow bash: a skipped segment does not change status."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+
+    def test_and_fail_then_or_runs(self):
+        out, code = self.shell._run_and_capture("false && echo A || echo B")
+        self.assertEqual(out.strip(), "B")
+        self.assertEqual(code, 0)
+
+    def test_and_success_then_or_skipped(self):
+        out, code = self.shell._run_and_capture("true && echo A || echo B")
+        self.assertEqual(out.strip(), "A")
+        self.assertEqual(code, 0)
+
+    def test_or_success_skips_then_and_runs(self):
+        out, code = self.shell._run_and_capture("true || echo A && echo B")
+        self.assertEqual(out.strip(), "B")
+        self.assertEqual(code, 0)
+
+    def test_or_fail_runs_both(self):
+        out, code = self.shell._run_and_capture("false || echo A && echo B")
+        self.assertEqual(out.strip(), "A\nB")
+        self.assertEqual(code, 0)
+
+
+class TestRunBuiltinExitCode(unittest.TestCase):
+    """run()/run_capture() update last_exit_code."""
+
+    def test_run_updates_last_exit_code(self):
+        import sys as _sys
+
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        ns = shell.executor._get_namespace()
+        ns["run"](_sys.executable, "-c", "import sys; sys.exit(7)")
+        self.assertEqual(shell.executor._last_exit_code, 7)
+        ns["run_capture"](_sys.executable, "-c", "pass")
+        self.assertEqual(shell.executor._last_exit_code, 0)
+
+
+class TestPipelineStageBuiltins(unittest.TestCase):
+    """true/false and quoted operators behave as pipeline stages."""
+
+    def test_pipeline_true_stage(self):
+        """true/false work as pipeline stages (also on Windows, no external)."""
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        out, code = shell._run_and_capture("true | cat")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "")
+        # A pipeline whose last stage is external still flows its output.
+        out, code = shell._run_and_capture("pwd | cat")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), os.getcwd())
+
+    def test_quoted_conditional_not_split(self):
+        """'&&' inside quotes is a literal argument, not a conditional."""
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        out, code = shell._run_and_capture('echo "a && b"')
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "a && b")
+
+
+class TestScriptMode(unittest.TestCase):
+    """Script files support multiline Python and correct exit codes."""
+
+    def _write(self, content, suffix=".psh"):
+        f = tempfile.NamedTemporaryFile(mode="w", suffix=suffix, delete=False)
+        f.write(content)
+        f.close()
+        return f.name
+
+    def test_multiline_python_block(self):
+        path = self._write("for i in range(3):\n    print(i)\n")
+        try:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = run_script(path)
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.getvalue().strip(), "0\n1\n2")
+        finally:
+            os.unlink(path)
+
+    def test_explicit_exit_zero_wins(self):
+        path = self._write("false\nexit(0)\n")
+        try:
+            self.assertEqual(run_script(path), 0)
+        finally:
+            os.unlink(path)
+
+    def test_explicit_exit_code(self):
+        path = self._write("exit(3)\n")
+        try:
+            self.assertEqual(run_script(path), 3)
+        finally:
+            os.unlink(path)
+
+    def test_backslash_continuation_python(self):
+        path = self._write("total = 1 + 2 + 3 + \\\n    4 + 5\nprint(total)\n")
+        try:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = run_script(path)
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.getvalue().strip(), "15")
+        finally:
+            os.unlink(path)
+
+    def test_source_multiline_block(self):
+        src = self._write("for i in range(2):\n    print('s', i)\n", suffix=".rc")
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        shell.executor.set_source_callback(shell._run_file_in_current_shell)
+        out = io.StringIO()
+        try:
+            with redirect_stdout(out):
+                shell.executor.run_command(["source", src])
+            self.assertEqual(out.getvalue().strip(), "s 0\ns 1")
+        finally:
+            os.unlink(src)
+
+
+class TestReadLineContinuation(unittest.TestCase):
+    """REPL continuation keeps backslashes and ignores comment delimiters."""
+
+    def test_backslash_continuation_kept_for_python(self):
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        entries = ["total = 1 + 2 + 3 + \\", "    4 + 5"]
+        with unittest.mock.patch.object(shell, "_read_editable", side_effect=entries):
+            line = shell._read_line()
+        self.assertEqual(line, "total = 1 + 2 + 3 + \\\n    4 + 5")
+        shell._eval(line)
+        self.assertEqual(shell._eval("total"), 15)
+
+    def test_comment_does_not_trigger_continuation(self):
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        self.assertFalse(shell._has_unclosed_delimiters("x = 1  # don't do that"))
+        self.assertFalse(shell._has_unclosed_delimiters("# (unclosed"))
+        self.assertTrue(shell._has_unclosed_delimiters("print("))
+        with unittest.mock.patch.object(
+            shell, "_read_editable", side_effect=["x = 1  # don't"]
+        ):
+            line = shell._read_line()
+        self.assertEqual(line, "x = 1  # don't")
+
+
+class TestBlockCompletion(unittest.TestCase):
+    """Multiline blocks end at a blank line or a dedented line, not at the
+    first parseable body line (which would truncate the block)."""
+
+    def test_repl_while_block_with_two_body_lines(self):
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        entries = ["n = 0", "while n < 3:", "    print(n)", "    n += 1", "2 + 40"]
+        with unittest.mock.patch.object(shell, "_read_editable", side_effect=entries):
+            first = shell._read_line()
+            self.assertEqual(first, "n = 0")
+            shell._eval(first)
+            block = shell._read_line()
+            self.assertEqual(block, "while n < 3:\n    print(n)\n    n += 1")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                shell._eval(block)
+            self.assertEqual(out.getvalue().strip(), "0\n1\n2")
+            # The dedented line was pushed back for the next logical line.
+            self.assertEqual(shell._read_line(), "2 + 40")
+
+    def test_repl_block_ends_at_blank_line(self):
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        entries = ["for i in range(2):", "    print(i)", "", "1 + 1"]
+        with unittest.mock.patch.object(shell, "_read_editable", side_effect=entries):
+            block = shell._read_line()
+            self.assertEqual(block, "for i in range(2):\n    print(i)")
+            self.assertEqual(shell._read_line(), "1 + 1")
+
+    def test_script_while_block(self):
+        f = tempfile.NamedTemporaryFile(mode="w", suffix=".psh", delete=False)
+        f.write("n = 0\nwhile n < 3:\n    print(n)\n    n += 1\nprint('done')\n")
+        f.close()
+        path = f.name
+        try:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = run_script(path)
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.getvalue().strip(), "0\n1\n2\ndone")
+        finally:
+            os.unlink(path)
+
+    def test_pipeline_python_stage_with_backslash_continuations(self):
+        """The README pipeline example: each continued line ends with '\\'."""
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
+            f.write("a b c\nd e\n")
+            path = f.name
+        try:
+            entries = [
+                f"cat {path} | \\",
+                "x = 0 \\",
+                "for f in sys.stdin: \\",
+                "    x = x + len(f.split(' ')) \\",
+                "print(x)",
+            ]
+            out = io.StringIO()
+            with unittest.mock.patch.object(shell, "_read_editable", side_effect=entries):
+                line = shell._read_line()
+                with redirect_stdout(out):
+                    shell._eval(line)
+            self.assertEqual(out.getvalue().strip(), "5")
+        finally:
+            os.unlink(path)
+
+    def test_script_nested_block(self):
+        f = tempfile.NamedTemporaryFile(mode="w", suffix=".psh", delete=False)
+        f.write("for i in range(2):\n    for j in range(2):\n        print(i, j)\nprint('end')\n")
+        f.close()
+        path = f.name
+        try:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = run_script(path)
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.getvalue().strip(), "0 0\n0 1\n1 0\n1 1\nend")
+        finally:
+            os.unlink(path)
+
+
+class TestModuleEntryPoint(unittest.TestCase):
+    """python -m pyshell propagates main()'s exit code."""
+
+    def test_exit_code_propagates(self):
+        import subprocess
+        import sys as _sys
+
+        proc = subprocess.run(
+            [_sys.executable, "-m", "pyshell", "--no-rc", "-c", "false"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 1)
+        proc = subprocess.run(
+            [_sys.executable, "-m", "pyshell", "--no-rc", "-c", "2+3"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("5", proc.stdout)
+
+
+class TestLargeOutputNoDeadlock(unittest.TestCase):
+    """Capture paths must drain pipes while the writer runs (>64KB output)."""
+
+    def test_large_capture_and_python_stage(self):
+        import subprocess
+        import sys as _sys
+
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        script = (
+            "import sys; sys.path.insert(0, sys.argv[1])\n"
+            "from pyshell.shell import Shell\n"
+            "s = Shell(); s.executor.set_exit_callback(lambda c: None)\n"
+            "out1, code1 = s._run_and_capture('echo $(seq 1 20000)')\n"
+            "out2 = s.executor._run_python_pipeline_stage(\n"
+            "    'for i in range(30000):\\n    print(i)', None)\n"
+            "print('OK', len(out1) > 65536, len(out2) > 65536)\n"
+        )
+        proc = subprocess.run(
+            [_sys.executable, "-c", script, repo],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("OK True True", proc.stdout)

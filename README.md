@@ -4,8 +4,8 @@ A command-line shell written in Python with **Python-like syntax**. Use Python e
 
 ## Features
 
-- **Python syntax**: Assign variables, evaluate expressions, call functions, use `print()`, etc.
-- **Shell commands**: Type a command and arguments (e.g. `ls -la`, `git status`); if it isn’t valid Python, it’s run as an external program.
+- **Python syntax**: Assign variables, evaluate expressions, call functions, use `print()`, etc. A bare name that exists in the namespace (`total`, `last_exit_code`) evaluates as Python; everything else that isn’t a command runs as Python too.
+- **Shell commands**: Type a command and arguments (e.g. `ls -la`, `git status`); when the first word is an alias, builtin, or resolves on PATH, the line runs as a command even if it also parses as Python.
 - **Multiline input**: Pure Python blocks get automatic `...` prompts; shell pipelines with Python stages use `\` at the end of each line (see [Multiline input at the prompt](#multiline-input-at-the-prompt)).
 - **Built-in commands**: `cd`, `pwd`, `exit`, `env`, `alias`, `unalias`, `jobs`, `fg`, `bg`, `help` (as commands or from Python). You can type `pwd` or `pwd()` — both work.
 - **PATH**: External commands (e.g. `ls`) are resolved using your `PATH`. On **Windows**, `ls`, `dir`, `cat`, and `echo` are built-in (Unix-style) when not on PATH.
@@ -13,7 +13,7 @@ A command-line shell written in Python with **Python-like syntax**. Use Python e
 - **mkdir -p**: Built-in `mkdir` supports `-p` / `--parents` to create parent directories on all platforms.
 - **Aliases**: `alias ll='ls -la'` then type `ll`; `unalias ll` to remove. Use `alias` with no args to list.
 - **Redirects**: `> file`, `>> file`, `< file`, `<<< string` (here-string), `2> err`, `2>> err`, `2>&1` (e.g. `echo hi > out.txt`, `cat <<< "hello"`).
-- **Background jobs**: End a command with `&` to run in background; `jobs` to list, `fg` to bring last job to foreground.
+- **Background jobs**: End a command (or a whole pipeline) with `&` to run in background; `jobs` to list, `fg` to bring last job to foreground.
 - **Custom prompt**: `prompt(">>> ")` or `prompt("{base} $ ")`; placeholders: `{cwd}`, `{base}`, `{user}`, `{hostname}`, `{time}`, `{exit}`, `{jobs}` (see [Prompt placeholders](#prompt-placeholders)).
 - **Tab completion**: Commands (builtins + PATH), filenames, and variables.
 - **Pipelines**: `cmd1 | cmd2` (e.g. `pwd | cat`). Stages that are valid Python run in the REPL namespace with prior stdout on `sys.stdin` (e.g. `cat file | for line in sys.stdin: ...`). **Python scripts on PATH**: if `program` is not found but `program.py` is, pyshell runs it (``program.`` also resolves to ``program.py``). **History** (persistent in `~/.pyshell_history`) and **last exit code** (`last_exit_code`). **Scripts**: `pyshell script.psh`.
@@ -248,9 +248,11 @@ Examples: `prompt("{user}@{hostname} {base} $ ")`, `prompt("[{time}] >>> ")`.
 
 ### Quoting
 
-- **Double and single quotes** group words into one argument; use them to include spaces or special characters in a command argument.
-- **Backslash** (`\`) escapes the next character (including newline for line continuation).
-- **Expansion**: After splitting the line, `$VAR` and `${VAR}` are replaced from the environment, and `~` / `~user` expand to home directories. This applies to command arguments and to redirect paths (including here-strings).
+- **Single quotes** (`'...'`) group words into one argument and make everything inside **literal** — no `$VAR`, `~`, or glob expansion (e.g. `awk '{print $1}'`).
+- **Double quotes** (`"..."`) group words and allow `$VAR` / `${VAR}` expansion, but not globs or `~`.
+- **Backslash** (`\`) escapes the next character outside single quotes (including newline for line continuation); `\$` and `\~` stay literal, and `hello\ world` is one argument.
+- **Expansion**: After splitting the line, `$VAR` and `${VAR}` are replaced from the environment, and `~` / `~user` expand to home directories — per the quoting rules above. This applies to command arguments and to redirect paths (including here-strings).
+- **Comments**: A `#` that starts a word begins a comment; the rest of the line is ignored (as in bash).
 - In the shell, run `help quoting` or `help('quoting')` for a short reference.
 
 ### Windows vs Unix

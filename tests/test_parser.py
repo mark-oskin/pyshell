@@ -5,6 +5,7 @@ from pyshell.parser import (
     parse_line,
     parse_redirects,
     has_conditional,
+    has_unquoted_redirect_or_background,
     split_conditional,
     python_block_continuation_needed,
     _split_command,
@@ -213,3 +214,62 @@ class TestConditional(unittest.TestCase):
         segments = split_conditional("false || echo ok")
         self.assertEqual(segments[0], ("false", "||"))
         self.assertEqual(segments[1], ("echo ok", None))
+
+
+class TestExpressionDispatch(unittest.TestCase):
+    """Bare Python operators between words mark an expression, not a command."""
+
+    def test_identifier_arithmetic_is_python(self):
+        kind, payload = parse_line("a + b")
+        self.assertEqual(kind, "python")
+
+    def test_identifier_multiplication_is_python(self):
+        kind, payload = parse_line("x * y")
+        self.assertEqual(kind, "python")
+
+    def test_flags_stay_shell(self):
+        kind, payload = parse_line("ls -la")
+        self.assertEqual(kind, "command")
+
+    def test_command_flags_with_numbers_stay_shell(self):
+        kind, payload = parse_line("git log -1 --oneline")
+        self.assertEqual(kind, "command")
+
+
+class TestParseRedirectsOperatorSplitting(unittest.TestCase):
+    """Operators split from words regardless of spacing; malformed input degrades."""
+
+    def test_redirect_without_space(self):
+        argv, redirects, _ = parse_redirects("echo hi >out.txt")
+        self.assertEqual(argv, ["echo", "hi"])
+        self.assertEqual(redirects, [(">", "out.txt")])
+
+    def test_stderr_without_space(self):
+        argv, redirects, _ = parse_redirects("echo hi 2>err.txt")
+        self.assertEqual(argv, ["echo", "hi"])
+        self.assertEqual(redirects, [("2>", "err.txt")])
+
+    def test_herestring(self):
+        argv, redirects, _ = parse_redirects("cat <<< hello")
+        self.assertEqual(redirects, [("<<<", "hello")])
+
+    def test_dangling_redirect_operator_no_crash(self):
+        argv, redirects, _ = parse_redirects("echo 2>")
+        self.assertEqual(argv, ["echo", "2>"])
+        self.assertEqual(redirects, [])
+        argv, redirects, _ = parse_redirects("echo 2 >")
+        self.assertEqual(argv, ["echo", "2", ">"])
+
+    def test_quoted_operator_is_word(self):
+        argv, redirects, _ = parse_redirects('echo "a > b"')
+        self.assertEqual(argv, ["echo", "a > b"])
+        self.assertEqual(redirects, [])
+
+
+class TestHasUnquotedRedirect(unittest.TestCase):
+    def test_dangling_forms_no_crash(self):
+        self.assertTrue(has_unquoted_redirect_or_background("echo 2>"))
+        self.assertTrue(has_unquoted_redirect_or_background("echo x 2>"))
+
+    def test_quoted_not_detected(self):
+        self.assertFalse(has_unquoted_redirect_or_background('echo "2>"'))

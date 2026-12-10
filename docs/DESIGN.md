@@ -18,9 +18,10 @@ pyshell is a command-line shell that accepts both **Python-like code** and **she
 
 | Module | Role |
 |--------|------|
-| **shell** | Entry point (`main`), REPL loop (`Shell`), line reading (built-in line editor), history load/save, startup config (`.pyshellrc`), and orchestration: parses line → dispatches to executor. |
+| **shell** | Entry point (`main`), REPL loop (`Shell`), line reading (prompt_toolkit-based), history load/save, startup config (`.pyshellrc`), and orchestration: AST-aware dispatch (Python vs shell) → executor. |
 | **line_reader** | TTY input via **prompt_toolkit** (readline-style editing); pipe fallback uses ``readline()``. |
-| **parser** | Classify line (Python vs command vs pipeline vs conditional), split pipelines and conditionals, tokenize command lines and extract redirects/background. No execution. |
+| **tokenizer** | Tokenize command lines into ``Word`` (a ``str`` subclass carrying quote context and an escape mask); split operators (``\|``, ``\|\|``, ``&&``, ``&``, redirects) regardless of spacing; skip ``#`` comments. Also ``has_top_level_shell_op`` for dispatch. |
+| **parser** | Classify line (Python vs command vs pipeline vs conditional), split pipelines and conditionals, extract redirects/background. Built on **tokenizer**. No execution. |
 | **executor** | Run Python (`run_python`), run builtins and external commands (`run_command`), run pipelines (`run_pipeline`), apply redirects, manage namespace, aliases, jobs, prompt, directory stack. |
 | **builtins** | Implementations of built-in commands (mkdir, cat, echo, ls/dir on Windows) and factory for Python-callable builtins (cd, pwd, run, help, etc.). |
 | **expansion** | Expand `$VAR`/`${VAR}` and `~` in strings; glob expansion for argv. Used by executor before running commands and for redirect paths. |
@@ -29,38 +30,44 @@ pyshell is a command-line shell that accepts both **Python-like code** and **she
 
 ### 2.2 Data flow (single line)
 
-1. **shell**: User input → `_read_line()` (prompt_toolkit on TTYs) → optional continuation until line complete.
-2. **shell**: `_eval(line)` → if conditional (`&&`/`||`), split and evaluate segments; else `_eval_one(cmd_line, redirects, background)`.
-3. **shell**: `_eval_one` uses **parser**: `parse_line(line)` → `("python" \| "command" \| "pipeline", payload)`. If the line has unquoted redirects/background, **parser** `parse_redirects(line)` yields `(argv, redirects, background)`; otherwise line may be run as Python.
+1. **shell**: User input → `_read_line()` (prompt_toolkit on TTYs) → optional continuation until `_line_complete()` (backslash, unclosed delimiters, Python block header).
+2. **shell**: `_eval(line)` → alias expansion → subshell check → `_wants_python(line)` (AST-aware dispatch) → `run_python` or `_run_shell_line`.
+3. **shell**: `_run_shell_line` expands command substitution, then `parse_redirects(line)` yields `(argv, redirects, background)`; `&&`/`||` go to `_eval_conditional` (each segment re-dispatched via `_eval_one`), unquoted `|` goes to `run_pipeline`, otherwise `run_command`.
 4. **executor**: For Python: `run_python(source, line)` (AST parse, eval/exec in namespace). For command: `run_command(argv, redirects, background)`. For pipeline: `run_pipeline(segments, redirects, background)`.
-5. **executor**: Commands: expand argv and redirect paths (expansion), resolve builtins vs PATH, apply redirects (`_apply_redirects`), run subprocess or builtin; set `_last_exit_code`.
+5. **executor**: Commands: expand argv and redirect paths (expansion, quote-aware), resolve builtins vs PATH, apply redirects (`_apply_redirects`), run subprocess or builtin; set `_last_exit_code`.
 6. **shell**: Result printed if non-empty; line added to history; loop continues.
 
 ### 2.3 Key types
 
-- **Redirects**: `list[tuple[str, str | None]]` — e.g. `[(">", "file"), ("<<<", "string")]`. Ops: `>`, `>>`, `<`, `<<<`, `2>`, `2>>`, `2>&1`.
-- **Namespace**: Single dict shared for Python execution; updated with env vars, `last_exit_code`, and `shell` helper; builtins injected on first use.
+- **Word** (`tokenizer`): `str` subclass carrying `quote` (`""`/`"'"`/`'"'`) and `esc` (per-character escape mask). Compares equal to plain strings, so token lists flow through existing APIs unchanged.
+- **Redirects**: `list[tuple[str, Word | None]]` — e.g. `[(">", "file"), ("<<<", "string")]`. Ops: `>`, `>>`, `1>`, `1>>`, `<`, `<<<`, `2>`, `2>>`, `2>&1` (other fd forms are warned and ignored).
+- **Namespace**: Single dict shared for Python execution; updated with env vars (never shadowing builtins), `last_exit_code`, and `shell` helper; builtins injected on first use.
 
 ---
 
 ## 3. Parsing and classification
 
-### 3.1 Python vs shell
+### 3.1 Python vs shell (AST-aware dispatch)
 
-- Lines with unquoted `|` (pipeline) or unquoted redirect/`&` are treated as shell; the parser never runs them as Python.
-- Path-qualified argv[0] (contains ``/`` or ``\\``, absolute, or ``~``) is always a command — e.g. ``ollama-test/agent --help`` must not parse as Python subtraction/division.
-- Otherwise: if the line is a **single identifier** (e.g. `pwd`, `ls`) or multiple tokens starting with an identifier without `=` or `(`, it is treated as a command **unless** it is valid Python (including compound headers like `for i in range(3):` that await an indented body). Shell commands that parse as simple expressions (e.g. `ls -la`) stay commands.
-- If the line parses as valid Python (AST), or is a compound statement header still missing its body, it is run as Python; else it is run as a command. So `2 + 3` → Python, `ls -la` → command, `for i in range(3):` → Python with `...` continuation for the body.
+`Shell._wants_python(line)` decides, in order:
+
+- **Shell** when the line has a top-level unquoted `|`, `&&`, `||`, or trailing `&` (**tokenizer.has_top_level_shell_op**; quotes, triple-quoted strings, `#` comments, and bracketed regions are skipped).
+- **Python** when the line is an incomplete block (compound header missing its body or unclosed delimiters), so the user gets a clear SyntaxError rather than "command not found".
+- **Shell** when the line does not parse as Python at all.
+- Otherwise the first word decides: a path-like word, an alias, or a builtin/command name (in `BUILTIN_NAMES` or resolvable on PATH) → shell; a bare name present in the namespace (variables, `last_exit_code`, user functions) → Python; anything else (e.g. `2 + 3`, new assignment targets, typos) → Python.
+
+Consequences: `total` (a variable) → Python; `ls -la` → command; `a + b` → Python; `x = 1 if a > 2 else 3` → Python (`>` stays a comparison); `ls > out` → command with redirect (resolution decides, not the `>` character).
 
 ### 3.2 Tokenization
 
-- **parser._split_command**: Splits by spaces; respects double/single quotes and backslash escape. Used for command words and for input to redirect parsing.
-- **parser.parse_redirects**: Consumes tokens from `_split_command`; builds argv, list of `(op, path)` redirects, and trailing `&` flag. Here-string `<<<` takes the next token as the string content.
+- **tokenizer.tokenize**: Splits into `Word`s; strips quotes (recording context), resolves backslash escapes outside single quotes (recording an escape mask), splits operators (`|`, `||`, `&&`, `&`, `>`, `>>`, `<`, `<<<`, fd forms `2>`, `2>>`, `2>&1`) into standalone words regardless of spacing (`>file`, `2>err`, `cmd&`), and drops `#` comments that start a word.
+- **parser._split_command**: Thin wrapper returning `tokenize(line)`.
+- **parser.parse_redirects**: Consumes words; builds argv, `(op, target)` redirects (target keeps its `Word` so expansion honors quoting), and trailing `&` flag. Here-string `<<<` takes the next word as the string content. Operators with no target, and `<<` (heredoc, unsupported), stay in argv instead of raising.
 
 ### 3.3 Conditionals and pipelines
 
-- **parser.has_conditional** / **split_conditional**: Split by unquoted `&&` and `||`; segments are evaluated in order; connectors short-circuit.
-- **parser._split_pipeline**: Split by unquoted `|`; each segment is a command line. Executor runs stages in a pipeline with pipes between them. When **segment_sources** text for a stage classifies as Python (**parse_line**), that stage runs via **executor._run_python_pipeline_stage** instead of a subprocess.
+- **parser.has_conditional** / **split_conditional**: Split by unquoted `&&` and `||`; segments are raw text (quotes preserved) and re-dispatched individually (a segment may be Python). bash semantics: a segment runs only when the connector before it agrees with the last *executed* segment's status, so `false && echo A || echo B` runs `echo B`.
+- **parser._split_pipeline**: Split by unquoted `|`; each segment is a command line. Executor runs stages in a pipeline with pipes between them. When **segment_sources** text for a stage classifies as Python (**parse_line**), that stage runs via **executor._run_python_pipeline_stage** instead of a subprocess. `true`/`false` stages are no-ops; on Windows the `ls`/`dir`/`cat`/`echo` builtins work as stages too.
 
 ---
 
@@ -77,11 +84,12 @@ pyshell is a command-line shell that accepts both **Python-like code** and **she
 
 ### 4.3 Redirects
 
-- **executor._apply_redirects**: Opens files for `>`, `>>`, `<`, `2>`, `2>>`; for `<<<` creates a pipe, writes string + newline, passes read end as stdin; `2>&1` sets stderr_to_stdout. Caller attaches these to subprocess or builtin output.
+- **executor._apply_redirects**: Opens files for `>`, `>>`, `1>`, `1>>`, `<`, `2>`, `2>>`; for `<<<` creates a pipe, writes string + newline, passes read end as stdin. Redirects are honored **in order**: `2>&1` records what stdout was at that position, so `cmd 2>&1 > f` sends stderr to the terminal and stdout to `f`, while `cmd > f 2>&1` sends both to `f`; a later `2>` file overrides an earlier `2>&1`. Unknown fd forms print a warning. Caller attaches these to subprocess or builtin output.
 
 ### 4.4 Pipelines and jobs
 
-- **executor.run_pipeline**: Non-Python stages run as subprocesses (or builtins); stdout of stage N feeds stage N+1. Python stages (**parse_line** on **segment_sources** text) run in the REPL namespace via **executor._run_python_pipeline_stage**: prior stage stdout is wired to **sys.stdin**, captured stdout becomes input to the next stage. If the last stage is Python and prints, that output is flushed to the terminal (or redirect target). Redirects apply to the last stage only. Background: `&` runs the (single) command or last pipeline stage in a new process group; **executor** tracks jobs for `jobs`/`fg`/`bg`.
+- **executor.run_pipeline**: Non-Python stages run as subprocesses (or builtins); stdout of stage N feeds stage N+1 via `communicate(input=...)` (no pre-write deadlock). Python stages (**parse_line** on **segment_sources** text) run in the REPL namespace via **executor._run_python_pipeline_stage**: prior stage stdout is wired to **sys.stdin**, captured stdout becomes input to the next stage. If the last stage is Python and prints, that output is flushed to the terminal (or redirect target). Foreground redirects apply to the last stage only. Background: a single command runs in a new process group; an all-external pipeline runs as **one job holding every stage process** (`_run_pipeline_background`, chained with pipes, not waited); a pipeline containing Python stages warns and runs in the foreground. **executor** tracks jobs for `jobs`/`fg`/`bg`; `fg` reaps all stage processes, `kill` signals the group (single-process jobs) or every stage pid (pipeline jobs).
+- Capture paths (`_run_and_capture`, `_run_python_pipeline_stage`) drain their pipes from a **reader thread** while the writer runs, so output larger than the pipe buffer cannot deadlock.
 
 ---
 
@@ -95,8 +103,10 @@ pyshell is a command-line shell that accepts both **Python-like code** and **she
 
 - **prompt_toolkit** drives interactive input on TTYs: standard Emacs/readline keybindings (Ctrl+A/E/K/U/W/D, history, completion), cross-platform (including macOS libedit quirks avoided). pyshell writes the full prompt string itself (so paths with spaces display correctly) and passes it to ``PromptSession.prompt()``.
 - **line_reader.read_editable_line**: Wraps prompt_toolkit; non-TTY stdin uses plain ``readline()``. Tab completion calls **Shell._get_completions**. Persistent history is loaded into an ``InMemoryHistory`` each read from **Shell._history**; entries are still saved to ``~/.pyshell_history`` on exit.
-- **shell._read_editable** / **_read_line**: Wrap the line reader. Continuation order: (1) trailing `\` — classic shell line continuation; (2) **shell._has_unclosed_delimiters** — unclosed quotes/brackets; (3) **parser.python_block_continuation_needed** — compound Python header (e.g. `for i in range(3):`) still missing its body. Each step reads another physical line at the `...` prompt and appends `\n` + text. Recalled multi-line history (embedded `\n` from prompt_toolkit) is submitted as-is without re-prompting.
-- **Multiline UX**: prompt_toolkit submits on Enter (**multiline=False**). Pure Python blocks often need no `\` because step (3) applies once the accumulated text is valid Python with a missing body. Lines containing an unquoted `|` are pipelines: step (3) does not apply to a prefix like `cat f |`, so piped multiline Python requires `\` at the end of each physical line until the full pipeline is complete.
+- **shell._read_editable** / **_read_line**: Wrap the line reader. A logical line continues while (1) it ends with `\` or has **shell._has_unclosed_delimiters** (unclosed quotes/brackets; `#` comments are skipped, so `x = 1  # don't` does not ask for more input), or (2) it is a compound Python header still missing its body (**parser.python_block_continuation_needed**). Each step reads another physical line at the `...` prompt. A trailing `\` joins with a plain newline when the text before it has a top-level shell operator, is a block header, or is already complete Python (**shell._newline_continuation**); otherwise the backslash is kept so Python sees an explicit continuation (`total = 1 + 2 + 3 + \` + `    4 + 5`). Recalled multi-line history (embedded `\n` from prompt_toolkit) is submitted as-is without re-prompting.
+- **Multiline blocks**: Once a header is missing its body, the REPL keeps reading until a **blank line** (the Python-REPL convention) or a **dedented line** ends the block; a dedented line is pushed back (`_pending_lines`) and becomes the next logical line. This avoids truncating multi-statement bodies (`while n < 3:` + `print(n)` + `n += 1` parses as complete after one body line).
+- **Multiline UX**: prompt_toolkit submits on Enter (**multiline=False**). Pure Python blocks need no `\` at all. Lines containing an unquoted `|` are pipelines: block detection does not apply to a prefix like `cat f |`, so piped multiline Python requires `\` at the end of each physical line until the full pipeline is complete (each `\` there means "plain newline", per _newline_continuation).
+- **shell._iter_script_lines**: Scripts (`.psh`), `source`/`.` files, and `.pyshellrc` use the same rules — backslash strip/keep per _newline_continuation, and block headers accumulate while lines stay indented deeper than the header (the first dedented line ends the block and is re-processed as its own line).
 
 ### 5.3 History persistence
 
@@ -106,9 +116,10 @@ pyshell is a command-line shell that accepts both **Python-like code** and **she
 
 ## 6. Startup and configuration
 
-- **main()**: Parses argv for `-c`, `-h`, `--no-rc`, `-v`, script path. Creates **Shell**, wires callbacks (exit, history, shell helper), then either runs `-c` command, script file, or **Shell.run()**.
+- **main()**: Parses argv for `-c`, `-h`, `--no-rc`, `-v`, script path. Creates **Shell**, wires callbacks (exit, history, source, shell helper), then either runs `-c` command, script file, or **Shell.run()**. `python -m pyshell` propagates main()'s exit code (`__main__` raises `SystemExit`).
 - **Shell.run**: Runs **Shell._run_startup_config** (`.pyshellrc` from cwd or home); prints banner; loads history; runs main loop; saves history on exit.
-- **Shell._run_file_in_current_shell** (used by source/.): Runs file in same namespace, line-by-line with continuation; used for `.pyshellrc` and `source file`.
+- **Shell._run_file_in_current_shell** (used by source/.): Runs file in same namespace via **_iter_script_lines**; used for `.pyshellrc` and `source file`.
+- **run_script**: Same iterator in a fresh Shell; an explicit `exit(code)` wins over the last command's status (no explicit exit → report `_last_exit_code`).
 
 ---
 

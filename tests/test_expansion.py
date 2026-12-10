@@ -74,3 +74,49 @@ class TestExpandRedirectPath(unittest.TestCase):
 
     def test_none(self):
         self.assertIsNone(expand_redirect_path(None, {}))
+
+
+class TestQuoteAwareExpansion(unittest.TestCase):
+    """Expansion honors the tokenizer's quote context."""
+
+    def test_single_quote_literal(self):
+        from pyshell.tokenizer import tokenize
+
+        out = expand_command_argv(tokenize("echo '$HOME'"), {"HOME": "/home/user"})
+        self.assertEqual(out, ["echo", "$HOME"])
+
+    def test_double_quote_vars_only_no_glob(self):
+        from pyshell.tokenizer import tokenize
+
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "a.py"), "w").close()
+            start = os.getcwd()
+            try:
+                os.chdir(d)
+                env = dict(os.environ)
+                out = expand_command_argv(tokenize('echo "*.py"'), env)
+                self.assertEqual(out, ["echo", "*.py"])
+                out = expand_command_argv(tokenize("echo *.py"), env)
+                self.assertEqual(out, ["echo", "a.py"])
+            finally:
+                os.chdir(start)
+
+    def test_backslash_dollar_not_expanded(self):
+        from pyshell.tokenizer import tokenize
+
+        out = expand_command_argv(tokenize("echo \\$HOME"), {"HOME": "/home/user"})
+        self.assertEqual(out, ["echo", "$HOME"])
+
+    def test_backslash_space_joined_word(self):
+        from pyshell.tokenizer import tokenize
+
+        out = expand_command_argv(tokenize("echo hello\\ world"), {"HOME": "/h"})
+        self.assertEqual(out, ["echo", "hello world"])
+
+    def test_redirect_target_quotes(self):
+        from pyshell.tokenizer import Word
+
+        env = {"VAR": "value"}
+        self.assertEqual(expand_redirect_path(Word("$VAR", "'"), env), "$VAR")
+        self.assertEqual(expand_redirect_path(Word("$VAR", '"'), env), "value")
+        self.assertEqual(expand_redirect_path(Word("$VAR"), env), "value")

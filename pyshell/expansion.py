@@ -1,12 +1,30 @@
 """Expand $VAR, ~, and globs in command arguments.
 
-Used by the executor for command argv and redirect paths. Expansion order
-in expand_command_argv: vars, then tilde, then glob.
+Used by the executor for command argv and redirect paths. Expansion honors
+the tokenizer's quote context: single-quoted words are literal, double-quoted
+words get $VAR expansion only, and unquoted words get variable, tilde, and
+glob expansion. Characters produced by backslash escapes (the Word.esc mask)
+are never expanded or globbed.
 """
 
 import glob as glob_module
 import os
 from typing import Any
+
+_LITERAL = "l"
+
+
+def _quote_of(item: Any) -> str:
+    """Return the quote context of a token ("", "'", or '"'); plain strs are unquoted."""
+    return getattr(item, "quote", "") or ""
+
+
+def _mask_of(item: Any, text: str) -> str:
+    """Return the escape mask for a token, or an all-normal mask for plain strs."""
+    m = getattr(item, "esc", "") or ""
+    if len(m) != len(text):
+        return "n" * len(text)
+    return m
 
 
 def expand_vars_in_string(s: str, env: dict[str, Any]) -> str:
@@ -19,11 +37,20 @@ def expand_vars_in_string(s: str, env: dict[str, Any]) -> str:
     Returns:
         New string with substitutions; unknown vars become empty.
     """
+    return _expand_vars_masked(s, env, "n" * len(s))
+
+
+def _expand_vars_masked(s: str, env: dict[str, Any], mask: str) -> str:
+    """Variable expansion that skips '$' characters marked literal in mask."""
     result: list[str] = []
     i = 0
     n = len(s)
     while i < n:
         if s[i] == "$" and i + 1 < n:
+            if mask[i] == _LITERAL:
+                result.append("$")
+                i += 1
+                continue
             if s[i + 1] == "{":
                 end = s.find("}", i + 2)
                 if end != -1:
@@ -82,31 +109,64 @@ def expand_glob_argv(argv: list[str]) -> list[str]:
 
 
 def expand_command_argv(argv: list[str], env: dict[str, Any]) -> list[str]:
-    """Apply variable, tilde, then glob expansion to command argv.
+    """Apply quote-aware variable, tilde, then glob expansion to command words.
 
     Args:
-        argv: List of raw tokens (before expansion).
+        argv: Tokens (Word or plain str) before expansion.
         env: Environment for $VAR expansion.
 
     Returns:
-        New argv with expand_vars_in_string, expand_tilde, then expand_glob_argv applied.
+        New list of strings: single-quoted words pass through literally;
+        double-quoted words get $VAR expansion only; unquoted words get
+        $VAR, ~, and glob expansion. Backslash-escaped characters are never
+        expanded or globbed.
     """
-    argv = [expand_vars_in_string(t, env) for t in argv]
-    argv = [expand_tilde(t) for t in argv]
-    argv = expand_glob_argv(argv)
-    return argv
+    out: list[str] = []
+    for item in argv:
+        text = str(item)
+        quote = _quote_of(item)
+        if quote == "'":
+            out.append(text)
+            continue
+        mask = _mask_of(item, text)
+        s = _expand_vars_masked(text, env, mask)
+        if quote == '"':
+            out.append(s)
+            continue
+        # Unquoted: tilde (word-initial and unescaped), then glob.
+        if text.startswith("~") and mask[0] == "n":
+            s = os.path.expanduser(s)
+        glob_masked = any(mask[k] == _LITERAL for k, ch in enumerate(text) if ch in "*?")
+        if ("*" in s or "?" in s) and not glob_masked:
+            matches = glob_module.glob(s, recursive="**" in s)
+            if matches:
+                out.extend(sorted(matches))
+            else:
+                out.append(s)
+        else:
+            out.append(s)
+    return out
 
 
 def expand_redirect_path(path: str | None, env: dict[str, Any]) -> str | None:
-    """Expand $VAR and ~ in a redirect file path or here-string content.
+    """Expand a redirect file path or here-string content, honoring quotes.
 
     Args:
-        path: Redirect path or <<< string content; None for 2>&1.
+        path: Redirect target or <<< string content (Word or str); None for 2>&1.
         env: Environment for $VAR expansion.
 
     Returns:
-        Expanded string, or None if path is None.
+        Expanded string (single-quoted targets stay literal; double-quoted
+        get $VAR only; unquoted get $VAR and ~), or None if path is None.
     """
     if path is None:
         return None
-    return expand_tilde(expand_vars_in_string(path, env))
+    text = str(path)
+    quote = _quote_of(path)
+    if quote == "'":
+        return text
+    mask = _mask_of(path, text)
+    s = _expand_vars_masked(text, env, mask)
+    if quote == '"':
+        return s
+    return os.path.expanduser(s)

@@ -1,24 +1,64 @@
 """Main REPL and shell orchestration.
 
-Entry point: main(). Shell runs the read-eval loop, line reading (built-in
-line editor), history load/save, and .pyshellrc. It uses the parser to
-classify lines and the executor to run Python or commands/pipelines.
+Entry point: main(). Shell runs the read-eval loop, line reading
+(prompt_toolkit-based line editor), history load/save, and .pyshellrc. It
+dispatches each logical line with AST-aware rules (Python vs shell) and uses
+the executor to run Python or commands/pipelines.
 """
 
+import ast
 import os
 import subprocess
 import sys
+import threading
 from pyshell.line_reader import read_editable_line, word_at_cursor
 from pyshell.parser import (
-    parse_line,
     parse_redirects,
-    has_unquoted_redirect_or_background,
-    has_conditional,
     split_conditional,
     python_block_continuation_needed,
+    is_complete_python,
     _split_pipeline,
 )
-from pyshell.executor import Executor
+from pyshell.tokenizer import has_top_level_shell_op
+from pyshell.executor import Executor, BUILTIN_NAMES
+from pyshell.command_resolve import lookup_command
+
+# Characters that mark the first word of a line as Python syntax rather than
+# a command name (os.path.basename("pyshell/x.py"), [x for x in xs], ...).
+_PYTHON_SYNTAX_CHARS = frozenset("()[]{}\"'`,;")
+
+
+def _first_word(line: str) -> str | None:
+    """Return the first whitespace-separated word of line, or None if empty."""
+    parts = line.strip().split()
+    return parts[0] if parts else None
+
+
+def _path_like(word: str) -> bool:
+    """True when a command word looks like a filesystem path to a program."""
+    return (
+        word.startswith("~")
+        or os.path.isabs(word)
+        or os.path.sep in word
+        or bool(os.path.altsep and os.path.altsep in word)
+    )
+
+
+def _newline_continuation(head: str) -> bool:
+    """True when a trailing backslash means "plain newline" rather than a
+    Python explicit line continuation.
+
+    Newline semantics apply when the text before the backslash has a
+    top-level shell operator (pipeline example), is a Python block header
+    missing its body, or is already complete Python; otherwise the
+    backslash is kept so Python sees an explicit continuation
+    ("total = 1 + 2 + 3 + \\" + newline + "    4 + 5").
+    """
+    if has_top_level_shell_op(head):
+        return True
+    if python_block_continuation_needed(head):
+        return True
+    return is_complete_python(head)
 
 
 def _pyshell_subprocess_argv(inner: str) -> list[str]:
@@ -92,6 +132,7 @@ def main() -> int:
         shell = Shell()
         shell.executor.set_exit_callback(shell.request_exit)
         shell.executor.set_history_callback(shell.get_history)
+        shell.executor.set_source_callback(shell._run_file_in_current_shell)
         shell.executor.set_shell_helper(ShellHelper(shell))
         try:
             result = shell._eval(cmd_c)
@@ -216,26 +257,17 @@ def run_script(path: str) -> int:
     """
     try:
         with open(path, encoding="utf-8") as f:
-            lines = f.read()
+            content = f.read()
     except OSError as e:
         print(f"pyshell: {e}", file=sys.stderr)
         return 127
     shell = Shell()
     shell.executor.set_exit_callback(shell.request_exit)
-    exit_code = 0
-    buffer: list[str] = []
-    for raw in lines.split("\n"):
-        if buffer and raw.strip().endswith("\\"):
-            buffer.append(raw.strip()[:-1])
-            continue
-        if buffer:
-            line = "\n".join(buffer) + "\n" + raw
-            buffer = []
-        else:
-            line = raw
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
+    shell.executor.set_history_callback(shell.get_history)
+    shell.executor.set_source_callback(shell._run_file_in_current_shell)
+    shell.executor.set_shell_helper(ShellHelper(shell))
+    exit_code: int | None = None  # None until an explicit exit() is seen
+    for line in shell._iter_script_lines(content):
         try:
             result = shell._eval(line)
             if result is not None and result != "":
@@ -246,15 +278,11 @@ def run_script(path: str) -> int:
         except Exception as e:
             print(f"Error: {e}", file=sys.stderr)
             exit_code = 1
-    if buffer:
-        line = "\n".join(buffer).strip()
-        if line:
-            try:
-                shell._eval(line)
-            except Exception as e:
-                print(f"Error: {e}", file=sys.stderr)
-                exit_code = 1
-    return exit_code or shell.executor._last_exit_code
+    if exit_code is None:
+        # No explicit exit(): report the last command's status. An explicit
+        # exit(0) wins even when earlier commands failed.
+        exit_code = shell.executor._last_exit_code
+    return exit_code
 
 
 class Shell:
@@ -269,6 +297,8 @@ class Shell:
         self._running = True
         self._history: list[str] = []
         self._line_key_source = None  # optional override for tests
+        self._subst_depth = 0  # command-substitution recursion guard
+        self._pending_lines: list[str] = []  # pushback for line reading
 
     def run(self, run_rc: bool = True) -> int:
         """Run the read-eval-print loop. Returns exit code. run_rc=False skips .pyshellrc."""
@@ -316,19 +346,7 @@ class Shell:
                 content = f.read()
         except OSError as e:
             raise OSError(f"cannot read {path}: {e}") from e
-        buffer: list[str] = []
-        for raw in content.split("\n"):
-            if buffer and raw.strip().endswith("\\"):
-                buffer.append(raw.strip()[:-1])
-                continue
-            if buffer:
-                line = "\n".join(buffer) + "\n" + raw
-                buffer = []
-            else:
-                line = raw
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
+        for line in self._iter_script_lines(content):
             try:
                 result = self._eval(line)
                 if result is not None and result != "":
@@ -338,16 +356,6 @@ class Shell:
             except Exception as e:
                 print(f"Error: {e}", file=sys.stderr)
                 raise
-        if buffer:
-            line = "\n".join(buffer).strip()
-            if line:
-                try:
-                    self._eval(line)
-                except SystemExit:
-                    raise
-                except Exception as e:
-                    print(f"Error: {e}", file=sys.stderr)
-                    raise
 
     def _run_startup_config(self) -> None:
         """Run .pyshellrc from cwd or home if present."""
@@ -359,19 +367,7 @@ class Shell:
                         content = f.read()
                 except OSError:
                     continue
-                buffer: list[str] = []
-                for raw in content.split("\n"):
-                    if buffer and raw.strip().endswith("\\"):
-                        buffer.append(raw.strip()[:-1])
-                        continue
-                    if buffer:
-                        line = "\n".join(buffer) + "\n" + raw
-                        buffer = []
-                    else:
-                        line = raw
-                    line = line.strip()
-                    if not line or line.startswith("#"):
-                        continue
+                for line in self._iter_script_lines(content):
                     try:
                         result = self._eval(line)
                         if result is not None and result != "":
@@ -380,13 +376,6 @@ class Shell:
                         raise
                     except Exception:
                         pass
-                if buffer:
-                    line = "\n".join(buffer).strip()
-                    if line:
-                        try:
-                            self._eval(line)
-                        except Exception:
-                            pass
                 break
 
     def _print_banner(self) -> None:
@@ -534,6 +523,12 @@ class Shell:
                     stack.pop()
                 i += 1
                 continue
+            if c == "#":
+                # Python comment: brackets/quotes inside it do not count
+                # (so "x = 1  # don't" does not ask for more input).
+                j = text.find("\n", i)
+                i = n if j == -1 else j
+                continue
             if c == "(":
                 stack.append(")")
                 i += 1
@@ -665,6 +660,9 @@ class Shell:
 
     def _read_line(self) -> str | None:
         r"""Read a line with optional continuation (trailing \ and unclosed delimiters)."""
+        if self._pending_lines:
+            # A dedented line pushed back while ending a Python block.
+            return self._pending_lines.pop(0)
         try:
             prompt = self.executor.get_prompt()
             line = self._read_editable(prompt)
@@ -674,85 +672,232 @@ class Shell:
             return None
         if "\n" in line:
             return line
-        while line.endswith("\\"):
-            line = line[:-1]
+        block_header = python_block_continuation_needed(line)
+        # Backslash / unclosed-delimiter continuation. A trailing backslash
+        # means either "plain newline" (shell operator, block header, or
+        # complete statement — see _newline_continuation) or a Python
+        # explicit continuation, which must keep the backslash.
+        while line.endswith("\\") or self._has_unclosed_delimiters(line):
             try:
                 cont = self._read_editable("... ")
                 if cont is None:
                     return line.strip() or None
-                line += "\n" + cont
+                if line.endswith("\\") and _newline_continuation(line[:-1].rstrip()):
+                    line = line[:-1].rstrip() + "\n" + cont
+                else:
+                    line += "\n" + cont
             except EOFError:
                 return line.strip() or None
-        while self._has_unclosed_delimiters(line):
-            try:
-                cont = self._read_editable("... ")
-                if cont is None:
-                    return line.strip() or None
+        # Compound header missing its body: the accumulated text can parse as
+        # complete after a single body line, so keep reading until a blank
+        # line (the Python-REPL convention) or a dedented line ends the
+        # block. A dedented line is pushed back for the next logical line.
+        if block_header or python_block_continuation_needed(line):
+            header_indent = len(line) - len(line.lstrip())
+            while True:
+                try:
+                    cont = self._read_editable("... ")
+                except EOFError:
+                    break
+                if cont is None or not cont.strip():
+                    break  # EOF or blank line: end of block
+                indent = len(cont) - len(cont.lstrip())
+                if indent <= header_indent:
+                    self._pending_lines.append(cont)
+                    break
                 line += "\n" + cont
-            except EOFError:
-                return line.strip() or None
-        while python_block_continuation_needed(line):
-            try:
-                cont = self._read_editable("... ")
-                if cont is None:
-                    return line.strip() or None
-                line += "\n" + cont
-            except EOFError:
-                return line.strip() or None
         return line
+
+    def _line_complete(self, line: str) -> bool:
+        """True when a (possibly multiline) logical line is complete.
+
+        Incomplete means: ends with a backslash continuation, has unclosed
+        brackets/quotes, or is a Python block header missing its body.
+        """
+        if line.endswith("\\"):
+            return False
+        if self._has_unclosed_delimiters(line):
+            return False
+        if python_block_continuation_needed(line):
+            return False
+        return True
+
+    def _iter_script_lines(self, content: str):
+        """Yield logical lines from script or rc-file content.
+
+        Applies the REPL's rules: backslash continuations, unclosed
+        delimiters, and Python block headers — a block accumulates while
+        lines stay indented deeper than its header and ends at the first
+        dedented line (which is re-processed as its own line) or EOF.
+        Blank lines and # comments are skipped outside a continued
+        construct; blank lines inside a block neither extend nor end it.
+        """
+        lines = content.split("\n")
+        buffer: list[str] = []
+        block_indent: int | None = None
+        idx = 0
+        while idx < len(lines):
+            raw = lines[idx]
+            idx += 1
+            stripped = raw.strip()
+            if block_indent is not None:
+                if not stripped:
+                    continue  # blank line: neither body nor terminator
+                indent = len(raw) - len(raw.lstrip())
+                if indent > block_indent:
+                    buffer.append(raw)
+                    continue
+                # Dedented: the block is complete; reprocess this line.
+                idx -= 1
+                line = "\n".join(buffer)
+                buffer = []
+                block_indent = None
+                if self._line_complete(line):
+                    yield line
+                else:
+                    buffer = [line]
+                continue
+            if buffer:
+                if stripped.endswith("\\"):
+                    head = stripped[:-1].rstrip()
+                    if _newline_continuation("\n".join(buffer + [head])):
+                        buffer.append(head)
+                    else:
+                        buffer.append(stripped)
+                    continue
+                buffer.append(raw)
+                line = "\n".join(buffer)
+                buffer = []
+                if self._line_complete(line):
+                    yield line
+                elif python_block_continuation_needed(line):
+                    buffer = [line]
+                    block_indent = len(line) - len(line.lstrip())
+                else:
+                    buffer = [line]
+                continue
+            if stripped.endswith("\\"):
+                head = stripped[:-1].rstrip()
+                if _newline_continuation(head):
+                    buffer = [head]
+                else:
+                    buffer = [stripped]
+                continue
+            if not stripped or stripped.startswith("#"):
+                continue
+            if self._line_complete(raw):
+                yield raw
+            elif python_block_continuation_needed(raw):
+                buffer = [raw]
+                block_indent = len(raw) - len(raw.lstrip())
+            else:
+                buffer = [raw]
+        if buffer:
+            yield "\n".join(buffer)
 
     def _run_and_capture(self, line: str) -> tuple[str, int]:
         """Run one line through _eval, capture stdout, return (output, exit_code).
-        Use a real pipe (not StringIO) so pipelines get a real fd and produce output on all platforms.
+
+        Uses a real pipe (not StringIO) so pipelines get a real fd and produce
+        output on all platforms. A reader thread drains the pipe while the
+        command runs, so output larger than the pipe buffer cannot deadlock;
+        the thread owns and closes the read end on every path.
         """
         old_stdout = sys.stdout
         rfd, wfd = os.pipe()
         enc = getattr(old_stdout, "encoding", None) or "utf-8"
         write_pipe = open(wfd, "w", encoding=enc)  # noqa: SIM115
         sys.stdout = write_pipe
+        chunks: list[str] = []
+
+        def drain() -> None:
+            try:
+                with os.fdopen(rfd, "r", encoding=enc) as read_pipe:
+                    chunks.append(read_pipe.read())
+            except OSError:  # pragma: no cover - defensive
+                pass
+
+        reader = threading.Thread(target=drain, daemon=True)
+        reader.start()
         try:
             self._eval(line.strip())
         finally:
             write_pipe.close()
             sys.stdout = old_stdout
-        with open(rfd, "r", encoding=enc) as read_pipe:
-            output = read_pipe.read()
-        return (output, self.executor._last_exit_code)
+        reader.join()
+        return ("".join(chunks), self.executor._last_exit_code)
 
     def _expand_command_substitution(self, line: str, depth: int = 0) -> str:
-        """Replace $(...) and `...` with command output. Max depth 5 to avoid infinite recursion."""
-        if depth > 5:
+        """Replace $(...) and `...` with command output, respecting quotes.
+
+        Single-quoted regions are literal (no substitution, bash-style);
+        substitutions inside double quotes do expand. Backslash escapes are
+        preserved. A recursion guard (max depth 5) stops runaway nesting;
+        expanded output is not re-scanned.
+        """
+        if depth > 5 or self._subst_depth > 5:
             return line
-        result = line
-        # Backticks: `cmd` -> same as $(cmd)
+        result: list[str] = []
         i = 0
-        while i < len(result):
-            if result[i] == "`":
-                j = result.find("`", i + 1)
-                if j == -1:
-                    break
-                sub = result[i + 1 : j].strip()
-                out, _ = self._run_and_capture(sub)
-                result = result[:i] + out.rstrip("\n") + result[j + 1 :]
-                i = 0
+        n = len(line)
+        in_dq = False
+        while i < n:
+            c = line[i]
+            if c == "\\" and i + 1 < n:
+                result.append(line[i : i + 2])
+                i += 2
                 continue
-            if result[i] == "$" and i + 1 < len(result) and result[i + 1] == "(":
+            if not in_dq and c == "'":
+                # Single-quoted: copy verbatim, no substitutions inside.
+                j = line.find("'", i + 1)
+                end = n if j == -1 else j + 1
+                result.append(line[i:end])
+                i = end
+                continue
+            if c == '"':
+                in_dq = not in_dq
+                result.append(c)
+                i += 1
+                continue
+            if c == "`":
+                j = line.find("`", i + 1)
+                if j == -1:
+                    result.append(c)
+                    i += 1
+                    continue
+                sub = line[i + 1 : j].strip()
+                result.append(self._capture_substitution(sub).rstrip("\n"))
+                i = j + 1
+                continue
+            if c == "$" and i + 1 < n and line[i + 1] == "(":
                 depth_paren = 1
                 j = i + 2
-                while j < len(result) and depth_paren > 0:
-                    if result[j] == "(":
+                while j < n and depth_paren > 0:
+                    if line[j] == "(":
                         depth_paren += 1
-                    elif result[j] == ")":
+                    elif line[j] == ")":
                         depth_paren -= 1
                     j += 1
                 if depth_paren == 0:
-                    sub = result[i + 2 : j - 1].strip()
-                    out, _ = self._run_and_capture(sub)
-                    result = result[:i] + out.rstrip("\n") + result[j:]
-                    i = 0
+                    sub = line[i + 2 : j - 1].strip()
+                    result.append(self._capture_substitution(sub).rstrip("\n"))
+                    i = j
                     continue
+                result.append(c)
+                i += 1
+                continue
+            result.append(c)
             i += 1
-        return result
+        return "".join(result)
+
+    def _capture_substitution(self, sub: str) -> str:
+        """Run one command substitution with a recursion guard; return its stdout."""
+        self._subst_depth += 1
+        try:
+            out, _ = self._run_and_capture(sub)
+        finally:
+            self._subst_depth -= 1
+        return out
 
     def _expand_aliases(self, line: str, depth: int = 0) -> str:
         """Expand first word if it is an alias. Max depth 10 to avoid infinite loops."""
@@ -777,81 +922,111 @@ class Shell:
             if inner:
                 self._run_subshell(inner)
             return None
-        # If line is valid Python and has no redirect/background, run as Python directly
-        # so quoted strings (e.g. print("hello")) are not mangled by parse_redirects.
-        if not has_unquoted_redirect_or_background(line):
-            try:
-                kind, payload = parse_line(line)
-                if kind == "python" and payload:
-                    return self.executor.run_python(payload, line)
-            except Exception:
-                pass
-        line = self._expand_command_substitution(line)
-        argv, redirects, background = parse_redirects(line)
-        cmd_line = " ".join(argv)
-        if not cmd_line.strip():
+        if self._wants_python(line):
+            return self.executor.run_python(line, line)
+        return self._run_shell_line(line)
+
+    def _wants_python(self, line: str) -> bool:
+        """Decide whether a line should run as Python (AST-aware dispatch).
+
+        Shell wins when the line has a top-level shell operator (|, &&, ||,
+        trailing &) or when its first word names a command (alias, builtin,
+        path, or something resolvable on PATH). Otherwise the line runs as
+        Python when it parses — including bare names that exist in the
+        namespace (variables), and incomplete blocks, which surface a clear
+        SyntaxError instead of a confusing "command not found".
+        """
+        if has_top_level_shell_op(line):
+            return False
+        if python_block_continuation_needed(line) or self._has_unclosed_delimiters(line):
+            return True
+        try:
+            ast.parse(line)
+        except SyntaxError:
+            return False
+        first = _first_word(line)
+        if first is None:
+            return True
+        if _PYTHON_SYNTAX_CHARS & set(first):
+            # The first word is an expression, not a command name — e.g.
+            # os.path.basename("pyshell/x.py") (the '/' is inside an
+            # argument), [x for x in xs], "s" if x else "t".
+            return True
+        if _path_like(first):
+            return False
+        if first in self.executor._aliases or first in BUILTIN_NAMES:
+            return False
+        if first in self.executor._get_namespace():
+            return True
+        if lookup_command(first):
+            return False
+        return True
+
+    def _run_shell_line(self, line: str, expand_subst: bool = True):
+        """Run a shell line: substitutions, then conditional chain, pipeline, or command.
+
+        Args:
+            line: The raw (alias-expanded) line.
+            expand_subst: When False, command substitution is skipped (segments
+                of an already-substituted line).
+        """
+        if expand_subst:
+            line = self._expand_command_substitution(line)
+        words, redirects, background = parse_redirects(line)
+        operators = {str(w) for w in words if not w.quote and w in ("|", "||", "&&")}
+        if "||" in operators or "&&" in operators:
+            return self._eval_conditional(split_conditional(line))
+        if "|" in operators:
+            segments = _split_pipeline(line)
+            if len(segments) >= 2:
+                payload = [parse_redirects(seg)[0] for seg in segments]
+                return self.executor.run_pipeline(
+                    payload,
+                    redirects=redirects,
+                    background=background,
+                    segment_sources=segments,
+                )
+        if not words:
             return None
-        if has_conditional(cmd_line):
-            return self._eval_conditional(split_conditional(cmd_line), redirects, background)
-        kind, payload = parse_line(cmd_line)
-        if kind == "python":
-            return self.executor.run_python(payload, cmd_line)
-        if kind == "command":
-            return self.executor.run_command(payload, redirects=redirects, background=background)
-        if kind == "pipeline":
-            return self._run_pipeline(line.strip(), payload, redirects, background)
-        return None
+        return self.executor.run_command(words, redirects=redirects, background=background)
 
-    def _run_pipeline(
-        self,
-        source_line: str,
-        payload: list[list[str]],
-        redirects: list,
-        background: bool,
-    ):
-        """Run a pipeline, passing original segment text for Python stage detection."""
-        return self.executor.run_pipeline(
-            payload,
-            redirects=redirects,
-            background=background,
-            segment_sources=_split_pipeline(source_line),
-        )
+    def _eval_conditional(self, chain: list[tuple[str, str | None]]):
+        """Run a chain of segments connected by && and ||.
 
-    def _eval_conditional(
-        self,
-        chain: list[tuple[str, str | None]],
-        redirects: list,
-        background: bool,
-    ):
-        """Run a chain of segments connected by && and ||. Only last segment gets redirects/background."""
+        bash semantics: segments run left to right, and each segment runs only
+        when the connector before it agrees with the last *executed* segment's
+        status (&& needs success, || needs failure), so
+        ``false && echo A || echo B`` runs ``echo B``. A skipped segment does
+        not change the tracked status. Redirects and background are taken from
+        each segment's own text.
+        """
         result = None
-        for i, (seg, connector) in enumerate(chain):
+        ok = True  # status of the last executed segment; first segment always runs
+        for idx, (seg, _connector) in enumerate(chain):
+            if idx > 0:
+                prev = chain[idx - 1][1]
+                if prev == "&&" and not ok:
+                    continue
+                if prev == "||" and ok:
+                    continue
             if not seg.strip():
                 continue
             seg = self._expand_aliases(seg)
             if not seg.strip():
                 continue
-            is_last = i == len(chain) - 1
-            redir = redirects if is_last else []
-            bg = background if is_last else False
-            result = self._eval_one(seg, redirects=redir, background=bg)
-            code = self.executor._last_exit_code
-            if connector == "&&" and code != 0:
-                break
-            if connector == "||" and code == 0:
-                break
+            result = self._eval_one(seg)
+            ok = self.executor._last_exit_code == 0
         return result
 
-    def _eval_one(self, cmd_line: str, redirects: list, background: bool):
-        """Parse and run one command or pipeline (no conditional splitting)."""
-        kind, payload = parse_line(cmd_line)
-        if kind == "python":
-            return self.executor.run_python(payload, cmd_line)
-        if kind == "command":
-            return self.executor.run_command(payload, redirects=redirects, background=background)
-        if kind == "pipeline":
-            return self._run_pipeline(cmd_line, payload, redirects, background)
-        return None
+    def _eval_one(self, cmd_line: str):
+        """Parse and run one command or pipeline segment (no conditional splitting).
+
+        Substitutions were already expanded on the full line, so they are not
+        re-expanded here.
+        """
+        if self._wants_python(cmd_line):
+            return self.executor.run_python(cmd_line, cmd_line)
+        return self._run_shell_line(cmd_line, expand_subst=False)
 
     def get_history(self) -> list[str]:
         """Return a copy of the current history list (for history builtin)."""
