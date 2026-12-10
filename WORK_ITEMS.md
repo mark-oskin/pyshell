@@ -8,14 +8,14 @@ Numbered for reference. Priorities are suggestions.
 
 1. **Heredoc** – `<<EOF` / `<<'EOF'` for multi-line stdin. (The tokenizer already emits `<<` as an operator word; it currently stays in argv.)
 2. ~~**Command substitution** – `$(cmd)` or `` `cmd` `` to substitute command output into the command line.~~ *(Done: quote-aware — single-quoted regions stay literal, substitutions inside double quotes expand, reader-thread capture, recursion guard.)*
-3. **Here-strings over 64KB** – `<<<` writes through a pipe before anything reads it; very large here-strings can block. *(Low priority.)*
+3. ~~**Here-strings over 64KB** – `<<<` writes through a pipe before anything reads it.~~ *(Done: a writer thread feeds the pipe, so large content cannot block.)*
 
 ---
 
 ## Line editing
 
 1. ~~**History search** – e.g. Ctrl+R reverse search.~~ *(Done: prompt_toolkit `enable_history_search`.)*
-2. **Line editor session caching** – a fresh `PromptSession` is built per input line; caching one would be faster and keep completion-menu state. *(Low priority.)*
+2. ~~**Line editor session caching** – a fresh `PromptSession` was built per input line.~~ *(Done: `line_reader.LineEditor` caches the session; typed-line history and Ctrl+R state persist across reads.)*
 
 ---
 
@@ -24,6 +24,7 @@ Numbered for reference. Priorities are suggestions.
 4. **`read` builtin** – Read a line from stdin into a variable (for scripts).
 5. **`export` builtin** – Export a variable into the environment for child processes from shell syntax.
 6. **`exec` builtin** – Replace shell with command.
+7. ~~**Sequential commands (`;`)** – `cmd1; cmd2`.~~ *(Done: `;` is a tokenizer operator; `_eval_sequential` runs segments in order, each with its own redirects/background; the exit code is the last segment's.)*
 
 ---
 
@@ -36,8 +37,8 @@ Numbered for reference. Priorities are suggestions.
 ## Job / process control
 
 8. ~~**Suspend (e.g. Ctrl+Z)** – Suspend foreground process and put in job list.~~ *(Done: Unix/Linux/WSL only; Windows has no suspend; unit tests for both.)*
-9. ~~**Job control in pipelines** – per-stage vs single job.~~ *(Done: a background pipeline runs as one job holding every stage process; `fg` reaps all stages; `kill` signals each stage. Pipelines containing Python stages warn and run in the foreground.)*
-10. **Finished-job pruning** – completed jobs stay in the job list (as `done`) until the shell exits; bash notifies and drops them. *(Low priority.)*
+9. ~~**Job control in pipelines** – per-stage vs single job.~~ *(Done: a background pipeline runs as one job holding every stage process; all stages join one process group on Unix, so `fg` hands the terminal to the whole job, `kill` signals the group, and `jobs` reports the job's overall status. Pipelines containing Python stages warn and run in the foreground.)*
+10. ~~**Finished-job pruning** – completed jobs stay in the job list.~~ *(Done: finished jobs are dropped with a bash-style `[id] Done` notice on stderr at the start of the next input line.)*
 11. **Pipeline subshell semantics** – builtins like `cd` in a pipeline stage affect the current shell (bash runs stages in subshells). *(Design decision needed.)*
 12. **fd redirects other than 0/1/2** – e.g. `3>file` parses but is warned-and-ignored (subprocess wiring only supports the standard fds).
 

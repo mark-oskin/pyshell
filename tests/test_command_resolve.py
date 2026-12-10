@@ -88,3 +88,16 @@ class TestResolveCommandArgv(unittest.TestCase):
             open(script, "w").close()
             path_env = self._with_path(bindir)
             self.assertEqual(lookup_command("program", path_env=path_env), script)
+
+    def test_lookup_cache_hits_only(self):
+        """Successful lookups are cached; misses are not (late arrivals resolve)."""
+        from pyshell import command_resolve
+
+        path_env = os.environ.get("PATH", "")
+        path = command_resolve.lookup_command("sh")
+        self.assertIsNotNone(path, "expected sh on PATH")
+        self.assertEqual(command_resolve.lookup_command("sh"), path)
+        self.assertIn(("sh", path_env), command_resolve._lookup_cache)
+        missing = "definitely_not_a_command_xyz"
+        self.assertIsNone(command_resolve.lookup_command(missing))
+        self.assertNotIn((missing, path_env), command_resolve._lookup_cache)

@@ -528,6 +528,26 @@ class TestBackgroundPipeline(unittest.TestCase):
         ex.run_command(["fg"])
         self.assertEqual(ex._jobs, [])
 
+    def test_unresolvable_stage_keeps_127(self):
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        py = sys.executable
+        out = io.StringIO()
+        with redirect_stdout(out):
+            ex.run_pipeline(
+                [
+                    [py, "-c", "print('a')"],
+                    ["definitely_not_a_command_xyz"],
+                    [py, "-c", "import sys; sys.stdin.read()"],
+                ],
+                background=True,
+            )
+        self.assertEqual(ex._last_exit_code, 127)
+        self.assertEqual(len(ex._jobs), 1)  # spawned stages still form a job
+        for p in ex._jobs[0]["procs"]:
+            p.wait()
+        ex._jobs.clear()
+
     def test_python_stage_background_warns_and_runs_foreground(self):
         from contextlib import redirect_stderr
 
@@ -543,6 +563,60 @@ class TestBackgroundPipeline(unittest.TestCase):
         self.assertIn("warning", err.getvalue().lower())
         self.assertEqual(ex._jobs, [])
         self.assertEqual(ex._last_exit_code, 0)
+
+
+class TestJobStatusMultiProc(unittest.TestCase):
+    """A pipeline job's status reflects all its stages."""
+
+    def test_mixed_procs_running(self):
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        py = sys.executable
+        p1 = subprocess.Popen([py, "-c", "import time; time.sleep(0.05)"])
+        p2 = subprocess.Popen([py, "-c", "import time; time.sleep(5)"])
+        ex._jobs.append({"id": 1, "procs": [p1, p2], "cmd": "mixed"})
+        try:
+            time.sleep(0.5)
+            self.assertEqual(ex.get_jobs()[0]["status"], "running")
+        finally:
+            p2.kill()
+            p1.wait()
+            p2.wait()
+        ex._jobs.clear()
+
+
+class TestHereStringLarge(unittest.TestCase):
+    """A here-string larger than the pipe buffer must not block."""
+
+    def test_large_here_string(self):
+        import subprocess as _sp
+
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        script = """
+import io
+import sys
+sys.path.insert(0, sys.argv[1])
+from contextlib import redirect_stdout
+from pyshell.executor import Executor
+ex = Executor()
+ex.set_exit_callback(lambda c: None)
+big = "x" * 200000
+buf = io.StringIO()
+with redirect_stdout(buf):
+    ex.run_command(
+        [sys.executable, "-c", "import sys; print(len(sys.stdin.read()))"],
+        redirects=[("<<<", big)],
+    )
+print("LEN", buf.getvalue().strip())
+"""
+        proc = _sp.run(
+            [sys.executable, "-c", script, repo],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("LEN 200001", proc.stdout)
 
 
 class TestRedirectsMisc(unittest.TestCase):

@@ -86,6 +86,8 @@ Examples:
 
   Pure Python (for/def/if/while/with/try ending in :):
     Automatic ... prompt for the body — usually no backslash needed.
+    The block ends at a blank line or at your first line typed back at
+    the header's indentation (e.g. your next command).
 
   Unclosed quotes or brackets:
     Automatic ... until delimiters balance.
@@ -463,7 +465,18 @@ def make_builtins(
             if set_exit_code:
                 set_exit_code(1)
             return 1
-        result = subprocess.run(list(args), env=subprocess_env())
+        try:
+            result = subprocess.run(list(args), env=subprocess_env())
+        except FileNotFoundError:
+            print(f"pyshell: run: command not found: {args[0]}", file=sys.stderr)
+            if set_exit_code:
+                set_exit_code(127)
+            return 127
+        except PermissionError:
+            print(f"pyshell: run: permission denied: {args[0]}", file=sys.stderr)
+            if set_exit_code:
+                set_exit_code(126)
+            return 126
         code = result.returncode if result.returncode is not None else 0
         if set_exit_code:
             set_exit_code(code)
@@ -475,12 +488,25 @@ def make_builtins(
             if set_exit_code:
                 set_exit_code(1)
             return ("", "run_capture(cmd, *args): at least one argument required", 1)
-        r = subprocess.run(
-            list(args),
-            capture_output=True,
-            text=True,
-            env=subprocess_env(),
-        )
+        try:
+            r = subprocess.run(
+                list(args),
+                capture_output=True,
+                text=True,
+                env=subprocess_env(),
+            )
+        except FileNotFoundError:
+            msg = f"pyshell: run_capture: command not found: {args[0]}"
+            print(msg, file=sys.stderr)
+            if set_exit_code:
+                set_exit_code(127)
+            return ("", msg, 127)
+        except PermissionError:
+            msg = f"pyshell: run_capture: permission denied: {args[0]}"
+            print(msg, file=sys.stderr)
+            if set_exit_code:
+                set_exit_code(126)
+            return ("", msg, 126)
         code = r.returncode if r.returncode is not None else 0
         if set_exit_code:
             set_exit_code(code)

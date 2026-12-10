@@ -61,6 +61,62 @@ def _history_from_list(entries: list[str]):
     return hist
 
 
+class LineEditor:
+    """Reads editable lines, caching the prompt_toolkit session across reads.
+
+    Non-TTY stdin falls back to the plain ``readline()`` reader; a
+    ``key_source`` routes to the minimal test loop. Caching the session keeps
+    prompt_toolkit's own history (typed lines, Ctrl+R search state) across
+    reads instead of rebuilding it per line.
+    """
+
+    def __init__(
+        self,
+        history: list[str],
+        complete: CompleteFn,
+        key_source: KeySource | None = None,
+    ) -> None:
+        self._entries = history
+        self._complete = complete
+        self._key_source = key_source
+        self._session = None
+
+    def read(self, prompt: str) -> str | None:
+        """Read one edited line; see the class docstring for mode selection."""
+        if self._key_source is not None:
+            return _test_edit_loop(
+                prompt, history=self._entries, complete=self._complete,
+                key_source=self._key_source,
+            )
+
+        if not (hasattr(sys.stdin, "isatty") and sys.stdin.isatty()):
+            sys.stdout.write(prompt)
+            sys.stdout.flush()
+            raw = sys.stdin.readline()
+            if raw == "":
+                return None
+            return raw.rstrip("\r\n")
+
+        if self._session is None:
+            from prompt_toolkit import PromptSession
+
+            self._session = PromptSession(
+                history=_history_from_list(self._entries),
+                completer=_build_completer(self._complete),
+                enable_history_search=True,
+                multiline=False,
+            )
+
+        from prompt_toolkit.formatted_text import ANSI
+
+        try:
+            # prompt_toolkit accepts ANSI in the prompt string (executor may
+            # emit colors).
+            return self._session.prompt(ANSI(prompt), handle_sigint=True)
+        except EOFError:
+            return None
+
+
 def read_editable_line(
     prompt: str,
     *,
@@ -69,32 +125,9 @@ def read_editable_line(
     key_source: KeySource | None = None,
 ) -> str | None:
     """Read one edited line from a TTY, or a plain line from a pipe."""
-    if key_source is not None:
-        return _test_edit_loop(prompt, history=history, complete=complete, key_source=key_source)
-
-    if not (hasattr(sys.stdin, "isatty") and sys.stdin.isatty()):
-        sys.stdout.write(prompt)
-        sys.stdout.flush()
-        raw = sys.stdin.readline()
-        if raw == "":
-            return None
-        return raw.rstrip("\r\n")
-
-    from prompt_toolkit import PromptSession
-    from prompt_toolkit.formatted_text import ANSI
-
-    session = PromptSession(
-        history=_history_from_list(history),
-        completer=_build_completer(complete),
-        enable_history_search=True,
-        multiline=False,
-    )
-
-    try:
-        # prompt_toolkit accepts ANSI in the prompt string (executor may emit colors).
-        return session.prompt(ANSI(prompt), handle_sigint=True)
-    except EOFError:
-        return None
+    return LineEditor(
+        history=history, complete=complete, key_source=key_source
+    ).read(prompt)
 
 
 # ---------------------------------------------------------------------------

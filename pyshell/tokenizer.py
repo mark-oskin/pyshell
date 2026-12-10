@@ -28,6 +28,7 @@ PIPE = "|"
 PIPE_OR = "||"
 AND_AND = "&&"
 BACKGROUND = "&"
+SEMICOLON = ";"
 
 # Redirect operator shapes recognized without an fd prefix.
 REDIRECT_OPS = frozenset({">", ">>", "<", "<<<"})
@@ -157,7 +158,7 @@ def tokenize(line: str) -> list[Word]:
             mask.append(_NORMAL)
             i += 1
             continue
-        if c in "|&<>":
+        if c in "|&<>;":
             prefix = "".join(buf)
             if c == "|":
                 flush()
@@ -167,6 +168,11 @@ def tokenize(line: str) -> list[Word]:
                 else:
                     words.append(Word(PIPE))
                     i += 1
+                continue
+            if c == SEMICOLON:
+                flush()
+                words.append(Word(SEMICOLON))
+                i += 1
                 continue
             if c == "&" and not (prefix.isdigit() and i + 1 < n and line[i + 1] == ">"):
                 flush()

@@ -171,6 +171,27 @@ class Executor:
             })
         return result
 
+    def _prune_finished_jobs(self) -> None:
+        """Drop finished background jobs, announcing each once (bash-style).
+
+        The notice goes to stderr so it never pollutes captured output.
+        Called at the start of every Shell._eval.
+        """
+        if not self._jobs:
+            return
+        remaining: list[dict[str, Any]] = []
+        for j in self._jobs:
+            procs = j.get("procs", [])
+            if procs and all(p.poll() is not None for p in procs):
+                print(
+                    f"[{j['id']}]  Done                    {j.get('cmd', '')}",
+                    file=sys.stderr,
+                )
+                continue
+            remaining.append(j)
+        if len(remaining) != len(self._jobs):
+            self._jobs = remaining
+
     def run_python(self, source: str, original_line: str) -> Any:
         """Execute Python source in the shell namespace.
 
@@ -776,15 +797,17 @@ class Executor:
     def _run_pipeline_background(self, segments: list, redirects: Redirects) -> None:
         """Start an all-external pipeline as one background job; do not wait.
 
-        Stages are chained with pipes and the job holds every stage process,
-        so fg/kill act on the whole pipeline. On Unix each stage joins its
-        own process group (preexec_fn); on Windows stages are signaled by pid.
-        Redirects: stdin to the first stage, stdout/stderr to the last.
+        Stages are chained with pipes and the job holds every stage process.
+        On Unix all stages join one process group (the first stage's pid), so
+        fg/bg/kill act on the whole job; on Windows stages are signaled by pid.
+        An unresolvable stage keeps the 127 exit code. Redirects: stdin to
+        the first stage, stdout/stderr to the last.
         """
         env = self._get_namespace()
         stdout_f, stderr_f, stdin_f, stderr_to_stdout = _apply_redirects(redirects)
         procs: list[Any] = []
         prev_out: Any = None  # previous stage's stdout pipe feeding this stdin
+        group_pid: int | None = None  # unix: the job's shared process group
         first = True
         code = 0
         try:
@@ -838,9 +861,17 @@ class Executor:
                     "text": True,
                 }
                 if os.name != "nt":
-                    kwargs["preexec_fn"] = _child_own_process_group
+                    # Every stage joins the job's group: the first stage
+                    # becomes its leader, later stages join it by pid.
+                    kwargs["preexec_fn"] = (
+                        _child_own_process_group
+                        if group_pid is None
+                        else _join_process_group(group_pid)
+                    )
                 proc = subprocess.Popen(**kwargs)  # type: ignore[arg-type]
                 procs.append(proc)
+                if os.name != "nt" and group_pid is None:
+                    group_pid = proc.pid
                 prev_out = proc.stdout if not is_last else None
                 first = False
             if procs:
@@ -852,10 +883,9 @@ class Executor:
                     "cmd": " ".join(" ".join(map(str, a)) for a in segments if a),
                 }
                 if os.name != "nt":
-                    job["pgid"] = procs[0].pid
+                    job["pgid"] = group_pid
                 self._jobs.append(job)
                 print(f"[{job_id}] {procs[0].pid}")
-                code = 0
             self._set_exit_code(code)
         finally:
             if stdout_f is not None and stdout_f != sys.stdout:
@@ -919,14 +949,20 @@ def _apply_redirects(redirects: Redirects) -> tuple[Any, Any, Any, bool]:
             if last_stderr_op == "dup":
                 dup_to_terminal = True
         elif op == "<<<":
-            # Here-string: feed string as stdin (path is the content; add newline like bash)
+            # Here-string: feed string as stdin (path is the content; add
+            # newline like bash). A writer thread keeps large content from
+            # blocking when nothing has read the pipe yet.
             rfd, wfd = os.pipe()
-            try:
-                with open(wfd, "w", encoding="utf-8") as w:
-                    w.write((path or "") + "\n")
-            except Exception:
-                os.close(rfd)
-                raise
+            content = (path or "") + "\n"
+
+            def write_content(content: str = content, wfd: int = wfd) -> None:
+                try:
+                    with open(wfd, "w", encoding="utf-8") as w:
+                        w.write(content)
+                except OSError:
+                    pass
+
+            threading.Thread(target=write_content, daemon=True).start()
             stdin_f = open(rfd, "r", encoding="utf-8")
         elif op == "<":
             stdin_f = open(path, "r", encoding="utf-8")
@@ -971,13 +1007,14 @@ def _process_stopped(pid: int) -> bool:
 
 
 def _job_status(procs: list, pid: int | None) -> str:
-    """Return 'running', 'stopped', or 'done' for a job's first process."""
+    """Return 'running', 'stopped', or 'done' for a job's processes."""
     if not procs or pid is None:
         return "done"
-    poll = procs[0].poll()
-    if poll is None:
+    if all(p.poll() is not None for p in procs):
+        return "done"
+    if procs[0].poll() is None:
         return "stopped" if (hasattr(os, "WIFSTOPPED") and _process_stopped(pid)) else "running"
-    return "done"
+    return "running"  # first stage finished; later stages still going
 
 
 def _find_job(jobs: list, spec: str | None) -> tuple[dict[str, Any] | None, int]:
@@ -1004,6 +1041,17 @@ def _child_own_process_group() -> None:
     So the parent can tcsetpgrp(tty, pid) and Ctrl+Z goes to the child.
     """
     os.setpgid(0, 0)
+
+
+def _join_process_group(pgid: int) -> Any:
+    """Return a preexec_fn that joins an existing process group.
+
+    Used for background pipeline stages so every stage shares the job's
+    process group (the first stage's pid) and fg/bg/kill act on the whole job.
+    """
+    def _preexec() -> None:
+        os.setpgid(0, pgid)
+    return _preexec
 
 
 def _restore_terminal_to_shell(tty_fd: int, shell_pgrp: int) -> None:
@@ -1272,11 +1320,11 @@ def _run_builtin_kill(args: list[str], jobs: list, set_exit_code: Any) -> None:
                 any_fail = True
                 continue
             pgid = job.get("pgid")
-            if os.name != "nt" and pgid is not None and len(procs) == 1:
-                # Single-process job: signal the whole process group.
+            if os.name != "nt" and pgid is not None:
+                # Unix jobs (including pipeline stages) share one group.
                 targets = [-pgid]
             else:
-                # Pipeline jobs (or Windows): signal every stage process.
+                # Windows: signal every stage process by pid.
                 targets = [p.pid for p in procs]
             for pid_or_pgid in targets:
                 try:

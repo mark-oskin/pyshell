@@ -58,7 +58,8 @@ Exposed as `shell` in the Python namespace. **Script API** for Python code and p
 | **_find_matching_paren(s, open_idx)** → int | Index of matching ')'; -1 if not found. |
 | **_is_subshell(line)** → bool | True if line is ( ... ) subshell form. |
 | **_extract_subshell_content(line)** → str | Content between ( and ) for subshell. |
-| **_eval(line)** | Evaluate one logical line: alias expansion → subshell → **_wants_python** dispatch → `run_python` or **_run_shell_line**. |
+| **_eval(line)** | Evaluate one logical line: prune finished jobs → alias expansion → subshell → **_wants_python** dispatch → `run_python` or **_run_shell_line**. |
+| **_eval_sequential(line)** | Run `;`-separated segments in order; each is dispatched on its own; the last segment's result/exit code wins. |
 | **_wants_python(line)** → bool | AST-aware dispatch: shell wins on top-level `\|`/`&&`/`\|\|`/trailing `&` or when the first word names a command (alias, builtin, path, PATH-resolvable); bare namespace names and everything else valid run as Python. |
 | **_run_shell_line(line, expand_subst=True)** | Expand command substitution, then run conditional chain / pipeline / command via **parser** and **executor**. |
 | **_eval_conditional(chain)** | Run &&/|| chain with bash semantics (skipped segments do not change the tracked status). |
@@ -83,7 +84,8 @@ Embedded `\n` from recalled history skips all of this. Pipeline lines with unquo
 
 | Function | Description |
 |----------|-------------|
-| **read_editable_line(prompt, \*, history, complete, key_source=None)** → str \| None | TTY: prompt_toolkit; pipe: ``readline()``; tests: ``key_source``. |
+| **LineEditor** | Class: reads editable lines with a cached prompt_toolkit session (history/search state persists across reads). TTY: prompt_toolkit; pipe: ``readline()``; tests: ``key_source``. |
+| **read_editable_line(prompt, \*, history, complete, key_source=None)** → str \| None | Thin wrapper: ``LineEditor(...).read(prompt)``. |
 | **word_at_cursor(line, cursor)** → tuple[str, int] | Word ending at cursor and its start index. |
 | **apply_completion(line, pos, replacement, \*, append_space=True)** → tuple[str, int] | Replace word at cursor with completion. |
 | **IterableKeySource** | Test helper: feed normalized key events from an iterable. |
@@ -118,6 +120,7 @@ Constants: **QUOTE_NONE/QUOTE_SINGLE/QUOTE_DOUBLE**, **PIPE/PIPE_OR/AND_AND/BACK
 | **_split_pipeline(line)** → list[str] | Split by \| respecting quotes; segment strings. |
 | **has_conditional(line)** → bool | True if unquoted && or \|\|. |
 | **split_conditional(line)** → list[tuple] | Split by &&/\|\|; [(segment, connector), ...]; segments are raw text (quotes preserved). |
+| **split_sequential(line)** → list[str] | Split by unquoted top-level `;` into raw segments; empty segments dropped. |
 | **parse_redirects(line)** → tuple | (argv, redirects, background). argv words are **Word**; redirects: (op, target Word or None). Operators split regardless of spacing; dangling operators and ``<<`` (heredoc, unsupported) stay in argv. |
 | **_split_command(line)** → list[Word] | Wrapper for **tokenizer.tokenize**. |
 
@@ -141,6 +144,7 @@ Constants: **QUOTE_NONE/QUOTE_SINGLE/QUOTE_DOUBLE**, **PIPE/PIPE_OR/AND_AND/BACK
 | **_set_exit_code(code)** | Set _last_exit_code and namespace["last_exit_code"]. |
 | **get_prompt()** → str | Current prompt string (placeholders expanded). |
 | **get_jobs()** → list[dict] | Snapshot of job list: id, cmd, status ('running'\|'stopped'\|'done'), pid. |
+| **_prune_finished_jobs()** | Drop finished background jobs with a bash-style `[id] Done` notice on stderr; called at the start of every Shell._eval. |
 | **run_python(source, original_line)** | Execute Python source; return value for expressions. |
 | **run_command(argv, redirects, background)** | Run one command (builtin or external). argv entries may be **tokenizer.Word** (quote-aware expansion). |
 | **run_pipeline(segments, redirects, background, segment_sources=None)** | Run pipeline; redirects on last stage. With **segment_sources**, stages whose text is valid Python run in the REPL namespace (prior stdout → **sys.stdin**). Background: all-external pipelines run as one job holding every stage; Python-stage pipelines warn and run in the foreground. |
@@ -171,6 +175,7 @@ Constants: **QUOTE_NONE/QUOTE_SINGLE/QUOTE_DOUBLE**, **PIPE/PIPE_OR/AND_AND/BACK
 | Function | Description |
 |----------|-------------|
 | **_safe_stdin()** | stdin for subprocess; DEVNULL if no fileno. |
+| **_join_process_group(pgid)** | preexec_fn factory: background pipeline stages join the job's process group. |
 | **_has_fileno(stream)** → bool | True if stream has fileno(). |
 | **_apply_redirects(redirects)** → tuple | (stdout_f, stderr_f, stdin_f, stderr_to_stdout). Honors redirect order (bash semantics for ``2>&1`` vs ``>``); unknown fd forms warn and are ignored. |
 | **_run_builtin_jobs(jobs)** | Print job list (id, pid, status, cmd). |
@@ -198,7 +203,7 @@ Command PATH resolution lives in **pyshell.command_resolve** (see below).
 |----------|-------------|
 | **path_lookup_names(name)** → list[str] | Ordered PATH names to try (``program`` → ``program``, ``program.py``; ``program.`` → ``program.py``). |
 | **resolve_command_argv(argv, \*, path_env=None)** → list \| None | Resolve ``argv[0]``; non-executable ``.py`` on PATH runs via ``sys.executable``. |
-| **lookup_command(name, \*, path_env=None)** → str \| None | Path for ``which`` / ``type`` (script path when run via Python). |
+| **lookup_command(name, \*, path_env=None)** → str \| None | Path for ``which`` / ``type`` (script path when run via Python). Successful lookups are cached (keyed by name and PATH); misses are not, so late arrivals still resolve. |
 
 ---
 

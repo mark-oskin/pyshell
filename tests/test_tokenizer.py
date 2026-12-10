@@ -85,6 +85,18 @@ class TestTokenize(unittest.TestCase):
         self.assertEqual(words[1], "a > b")
         self.assertEqual(words[1].quote, '"')
 
+    def test_semicolon_operator(self):
+        self.assertEqual([str(w) for w in tokenize("a;b")], ["a", ";", "b"])
+        self.assertEqual(
+            [str(w) for w in tokenize("echo a; echo b")],
+            ["echo", "a", ";", "echo", "b"],
+        )
+
+    def test_quoted_semicolon_is_word(self):
+        words = tokenize('echo "a; b"')
+        self.assertEqual([str(w) for w in words], ["echo", "a; b"])
+        self.assertEqual(words[1].quote, '"')
+
 
 class TestHasTopLevelShellOp(unittest.TestCase):
     def test_pipe(self):

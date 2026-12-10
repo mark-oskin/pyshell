@@ -124,8 +124,16 @@ def resolve_command_argv(
     return prefix + argv[1:]
 
 
+# Successful lookups only, keyed by (name, PATH): repeated dispatch is cheap,
+# and misses are never cached so a command that appears later still resolves.
+_lookup_cache: dict[tuple[str, str], str] = {}
+
+
 def lookup_command(name: str, *, path_env: str | None = None) -> str | None:
     """Return the path shown by ``which`` / ``type`` for ``name``.
+
+    Successful lookups are cached (keyed by name and PATH); misses are not
+    cached, so a command that appears later in the session still resolves.
 
     Args:
         name: Command name.
@@ -134,9 +142,17 @@ def lookup_command(name: str, *, path_env: str | None = None) -> str | None:
     Returns:
         Resolved script path, or None if not found.
     """
+    path_env = path_env if path_env is not None else os.environ.get("PATH", "")
+    key = (name, path_env)
+    cached = _lookup_cache.get(key)
+    if cached is not None:
+        return cached
     resolved = resolve_command_argv([name], path_env=path_env)
     if resolved is None:
         return None
     if len(resolved) >= 2 and resolved[0] == sys.executable:
-        return resolved[1]
-    return resolved[0]
+        result = resolved[1]
+    else:
+        result = resolved[0]
+    _lookup_cache[key] = result
+    return result

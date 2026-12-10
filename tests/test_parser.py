@@ -7,6 +7,7 @@ from pyshell.parser import (
     has_conditional,
     has_unquoted_redirect_or_background,
     split_conditional,
+    split_sequential,
     python_block_continuation_needed,
     _split_command,
     _split_pipeline,
@@ -273,3 +274,21 @@ class TestHasUnquotedRedirect(unittest.TestCase):
 
     def test_quoted_not_detected(self):
         self.assertFalse(has_unquoted_redirect_or_background('echo "2>"'))
+
+
+class TestSplitSequential(unittest.TestCase):
+    """split_sequential splits on unquoted top-level ';'."""
+
+    def test_basic(self):
+        self.assertEqual(split_sequential("echo a; echo b"), ["echo a", "echo b"])
+
+    def test_three_segments(self):
+        self.assertEqual(split_sequential("a; b; c"), ["a", "b", "c"])
+
+    def test_quoted_semicolon_not_split(self):
+        self.assertEqual(split_sequential('echo "a; b"'), ['echo "a; b"'])
+
+    def test_empty_segments_dropped(self):
+        self.assertEqual(split_sequential("echo a;;"), ["echo a"])
+        self.assertEqual(split_sequential(";echo a"), ["echo a"])
+        self.assertEqual(split_sequential(""), [])

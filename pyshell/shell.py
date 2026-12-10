@@ -11,10 +11,11 @@ import os
 import subprocess
 import sys
 import threading
-from pyshell.line_reader import read_editable_line, word_at_cursor
+from pyshell.line_reader import LineEditor, word_at_cursor
 from pyshell.parser import (
     parse_redirects,
     split_conditional,
+    split_sequential,
     python_block_continuation_needed,
     is_complete_python,
     _split_pipeline,
@@ -299,6 +300,7 @@ class Shell:
         self._line_key_source = None  # optional override for tests
         self._subst_depth = 0  # command-substitution recursion guard
         self._pending_lines: list[str] = []  # pushback for line reading
+        self._editor: LineEditor | None = None  # cached line editor
 
     def run(self, run_rc: bool = True) -> int:
         """Run the read-eval-print loop. Returns exit code. run_rc=False skips .pyshellrc."""
@@ -449,9 +451,7 @@ class Shell:
                         if k not in ("PATH",) or var_prefix:
                             completions.append("$" + k)
             elif not (raw_word and raw_word.startswith("$")):
-                builtins = ["cd", "pwd", "exit", "env", "run", "run_capture", "history", "alias", "unalias", "prompt", "help", "jobs", "fg", "bg", "kill", "pushd", "popd", "dirs", "type", "which", "source"]
-                if os.name == "nt":
-                    builtins = builtins + ["ls", "dir", "cat", "echo"]
+                builtins = sorted(BUILTIN_NAMES)
                 for b in builtins:
                     if b.lower().startswith(prefix_lower):
                         completions.append(b)
@@ -650,13 +650,14 @@ class Shell:
         self.executor._set_exit_code(proc.returncode if proc.returncode is not None else 0)
 
     def _read_editable(self, prompt: str) -> str | None:
-        """Read one edited line (prompt_toolkit on TTYs)."""
-        return read_editable_line(
-            prompt,
-            history=self._history,
-            complete=self._get_completions,
-            key_source=self._line_key_source,
-        )
+        """Read one edited line (prompt_toolkit session cached across reads)."""
+        if self._editor is None:
+            self._editor = LineEditor(
+                history=self._history,
+                complete=self._get_completions,
+                key_source=self._line_key_source,
+            )
+        return self._editor.read(prompt)
 
     def _read_line(self) -> str | None:
         r"""Read a line with optional continuation (trailing \ and unclosed delimiters)."""
@@ -677,7 +678,7 @@ class Shell:
         # means either "plain newline" (shell operator, block header, or
         # complete statement — see _newline_continuation) or a Python
         # explicit continuation, which must keep the backslash.
-        while line.endswith("\\") or self._has_unclosed_delimiters(line):
+        while line.endswith("\\") or self._delimiters_incomplete(line):
             try:
                 cont = self._read_editable("... ")
                 if cont is None:
@@ -711,14 +712,16 @@ class Shell:
     def _line_complete(self, line: str) -> bool:
         """True when a (possibly multiline) logical line is complete.
 
-        Incomplete means: ends with a backslash continuation, has unclosed
-        brackets/quotes, or is a Python block header missing its body.
+        Incomplete means: ends with a backslash continuation, is a Python
+        block header missing its body, or has unclosed brackets/quotes —
+        unless the first word names a command, in which case a stray quote
+        is just an argument ("echo don't" is complete, and runs as shell).
         """
         if line.endswith("\\"):
             return False
-        if self._has_unclosed_delimiters(line):
-            return False
         if python_block_continuation_needed(line):
+            return False
+        if self._delimiters_incomplete(line):
             return False
         return True
 
@@ -916,6 +919,7 @@ class Shell:
 
     def _eval(self, line: str):
         """Parse and execute one line; return result for printing or None."""
+        self.executor._prune_finished_jobs()
         line = self._expand_aliases(line)
         if self._is_subshell(line):
             inner = self._extract_subshell_content(line)
@@ -938,13 +942,17 @@ class Shell:
         """
         if has_top_level_shell_op(line):
             return False
-        if python_block_continuation_needed(line) or self._has_unclosed_delimiters(line):
+        if python_block_continuation_needed(line):
+            return True
+        first = _first_word(line)
+        if self._delimiters_incomplete(line):
+            # An unfinished Python line surfaces a clear SyntaxError rather
+            # than a confusing "command not found".
             return True
         try:
             ast.parse(line)
         except SyntaxError:
             return False
-        first = _first_word(line)
         if first is None:
             return True
         if _PYTHON_SYNTAX_CHARS & set(first):
@@ -962,6 +970,27 @@ class Shell:
             return False
         return True
 
+    def _first_word_is_command(self, first: str) -> bool:
+        """True when the first word names a command (alias, builtin, path, or on PATH)."""
+        return (
+            _path_like(first)
+            or first in self.executor._aliases
+            or first in BUILTIN_NAMES
+            or bool(lookup_command(first))
+        )
+
+    def _delimiters_incomplete(self, line: str) -> bool:
+        """True when unclosed brackets/quotes mean the line needs more input.
+
+        A command first word keeps shell priority: the stray quote is an
+        argument ("echo don't" is complete), so the line does not hang the
+        continuation prompt or swallow the rest of a script.
+        """
+        if not self._has_unclosed_delimiters(line):
+            return False
+        first = _first_word(line)
+        return first is None or not self._first_word_is_command(first)
+
     def _run_shell_line(self, line: str, expand_subst: bool = True):
         """Run a shell line: substitutions, then conditional chain, pipeline, or command.
 
@@ -973,6 +1002,9 @@ class Shell:
         if expand_subst:
             line = self._expand_command_substitution(line)
         words, redirects, background = parse_redirects(line)
+        if any(not w.quote and w == ";" for w in words):
+            # Command list (`cmd1; cmd2`) is the outermost construct.
+            return self._eval_sequential(line)
         operators = {str(w) for w in words if not w.quote and w in ("|", "||", "&&")}
         if "||" in operators or "&&" in operators:
             return self._eval_conditional(split_conditional(line))
@@ -1016,6 +1048,18 @@ class Shell:
                 continue
             result = self._eval_one(seg)
             ok = self.executor._last_exit_code == 0
+        return result
+
+    def _eval_sequential(self, line: str):
+        """Run `;`-separated segments in order; return the last one's result.
+
+        Each segment is dispatched on its own (Python, conditional, pipeline,
+        or command) with its own redirects and background flag; the exit code
+        is that of the last segment, as in bash.
+        """
+        result = None
+        for seg in split_sequential(line):
+            result = self._eval_one(seg)
         return result
 
     def _eval_one(self, cmd_line: str):

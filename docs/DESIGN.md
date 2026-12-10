@@ -19,7 +19,7 @@ pyshell is a command-line shell that accepts both **Python-like code** and **she
 | Module | Role |
 |--------|------|
 | **shell** | Entry point (`main`), REPL loop (`Shell`), line reading (prompt_toolkit-based), history load/save, startup config (`.pyshellrc`), and orchestration: AST-aware dispatch (Python vs shell) → executor. |
-| **line_reader** | TTY input via **prompt_toolkit** (readline-style editing); pipe fallback uses ``readline()``. |
+| **line_reader** | TTY input via **prompt_toolkit** (`LineEditor`, session cached across reads); pipe fallback uses ``readline()``. |
 | **tokenizer** | Tokenize command lines into ``Word`` (a ``str`` subclass carrying quote context and an escape mask); split operators (``\|``, ``\|\|``, ``&&``, ``&``, redirects) regardless of spacing; skip ``#`` comments. Also ``has_top_level_shell_op`` for dispatch. |
 | **parser** | Classify line (Python vs command vs pipeline vs conditional), split pipelines and conditionals, extract redirects/background. Built on **tokenizer**. No execution. |
 | **executor** | Run Python (`run_python`), run builtins and external commands (`run_command`), run pipelines (`run_pipeline`), apply redirects, manage namespace, aliases, jobs, prompt, directory stack. |
@@ -32,7 +32,7 @@ pyshell is a command-line shell that accepts both **Python-like code** and **she
 
 1. **shell**: User input → `_read_line()` (prompt_toolkit on TTYs) → optional continuation until `_line_complete()` (backslash, unclosed delimiters, Python block header).
 2. **shell**: `_eval(line)` → alias expansion → subshell check → `_wants_python(line)` (AST-aware dispatch) → `run_python` or `_run_shell_line`.
-3. **shell**: `_run_shell_line` expands command substitution, then `parse_redirects(line)` yields `(argv, redirects, background)`; `&&`/`||` go to `_eval_conditional` (each segment re-dispatched via `_eval_one`), unquoted `|` goes to `run_pipeline`, otherwise `run_command`.
+3. **shell**: `_run_shell_line` expands command substitution, then `parse_redirects(line)` yields `(argv, redirects, background)`; `;` lists go to `_eval_sequential` (each segment re-dispatched via `_eval_one`), `&&`/`||` to `_eval_conditional`, unquoted `|` to `run_pipeline`, otherwise `run_command`.
 4. **executor**: For Python: `run_python(source, line)` (AST parse, eval/exec in namespace). For command: `run_command(argv, redirects, background)`. For pipeline: `run_pipeline(segments, redirects, background)`.
 5. **executor**: Commands: expand argv and redirect paths (expansion, quote-aware), resolve builtins vs PATH, apply redirects (`_apply_redirects`), run subprocess or builtin; set `_last_exit_code`.
 6. **shell**: Result printed if non-empty; line added to history; loop continues.
@@ -88,8 +88,8 @@ Consequences: `total` (a variable) → Python; `ls -la` → command; `a + b` →
 
 ### 4.4 Pipelines and jobs
 
-- **executor.run_pipeline**: Non-Python stages run as subprocesses (or builtins); stdout of stage N feeds stage N+1 via `communicate(input=...)` (no pre-write deadlock). Python stages (**parse_line** on **segment_sources** text) run in the REPL namespace via **executor._run_python_pipeline_stage**: prior stage stdout is wired to **sys.stdin**, captured stdout becomes input to the next stage. If the last stage is Python and prints, that output is flushed to the terminal (or redirect target). Foreground redirects apply to the last stage only. Background: a single command runs in a new process group; an all-external pipeline runs as **one job holding every stage process** (`_run_pipeline_background`, chained with pipes, not waited); a pipeline containing Python stages warns and runs in the foreground. **executor** tracks jobs for `jobs`/`fg`/`bg`; `fg` reaps all stage processes, `kill` signals the group (single-process jobs) or every stage pid (pipeline jobs).
-- Capture paths (`_run_and_capture`, `_run_python_pipeline_stage`) drain their pipes from a **reader thread** while the writer runs, so output larger than the pipe buffer cannot deadlock.
+- **executor.run_pipeline**: Non-Python stages run as subprocesses (or builtins); stdout of stage N feeds stage N+1 via `communicate(input=...)` (no pre-write deadlock). Python stages (**parse_line** on **segment_sources** text) run in the REPL namespace via **executor._run_python_pipeline_stage**: prior stage stdout is wired to **sys.stdin**, captured stdout becomes input to the next stage. If the last stage is Python and prints, that output is flushed to the terminal (or redirect target). Foreground redirects apply to the last stage only. Background: a single command runs in a new process group; an all-external pipeline runs as **one job holding every stage process** (`_run_pipeline_background`, chained with pipes, not waited; an unresolvable stage keeps the 127 exit code); a pipeline containing Python stages warns and runs in the foreground. On Unix **every stage joins one process group** (the first stage's pid, via `_join_process_group`), so `fg` hands the terminal to the whole job, `kill` signals the group, and job status reflects all stages. **executor** tracks jobs for `jobs`/`fg`/`bg`; `fg` reaps all stage processes; finished jobs are pruned with a bash-style `[id] Done` notice on stderr (`_prune_finished_jobs`, called at the start of every `Shell._eval`).
+- Capture paths (`_run_and_capture`, `_run_python_pipeline_stage`) drain their pipes from a **reader thread** while the writer runs, so output larger than the pipe buffer cannot deadlock; here-strings (`<<<`) are fed from a writer thread for the same reason.
 
 ---
 

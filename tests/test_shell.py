@@ -873,6 +873,144 @@ class TestBlockCompletion(unittest.TestCase):
             os.unlink(path)
 
 
+class TestOddQuoteLines(unittest.TestCase):
+    """Command lines with unmatched quotes run as shell, not Python.
+
+    "echo don't" must print don't — the stray apostrophe is an argument,
+    not an unterminated Python string (and must not swallow the rest of
+    piped input or a script).
+    """
+
+    def test_apostrophe_argument(self):
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        out, code = shell._run_and_capture("echo don't")
+        self.assertEqual(code, 0)
+        # The unmatched quote character is stripped by the tokenizer (lenient;
+        # bash errors instead) — the point is that the line RUNS as shell.
+        self.assertEqual(out.strip(), "dont")
+
+    def test_unclosed_double_quote_argument(self):
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        out, code = shell._run_and_capture('echo "unclosed')
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "unclosed")
+
+    def test_line_complete_with_command_quote(self):
+        shell = Shell()
+        self.assertTrue(shell._line_complete("echo \"unclosed"))
+        self.assertFalse(shell._line_complete("print("))
+        self.assertFalse(shell._line_complete("x = 'abc"))
+
+    def test_script_not_swallowed_by_odd_quote(self):
+        f = tempfile.NamedTemporaryFile(mode="w", suffix=".psh", delete=False)
+        f.write("echo don't\npwd\n")
+        f.close()
+        path = f.name
+        try:
+            from contextlib import redirect_stderr
+
+            out = io.StringIO()
+            err = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = run_script(path)
+            self.assertEqual(rc, 0)
+            lines = out.getvalue().splitlines()
+            self.assertEqual(lines[0], "dont")
+            self.assertEqual(lines[1], os.getcwd())
+        finally:
+            os.unlink(path)
+
+    def test_run_missing_command_returns_127(self):
+        import sys as _sys
+
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        ns = shell.executor._get_namespace()
+        from contextlib import redirect_stderr
+
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = ns["run"]("definitely_not_a_command_xyz")
+        self.assertEqual(code, 127)
+        self.assertEqual(shell.executor._last_exit_code, 127)
+        self.assertIn("command not found", err.getvalue())
+
+    def test_run_capture_missing_command_returns_127(self):
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        ns = shell.executor._get_namespace()
+        from contextlib import redirect_stderr
+
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out, errtxt, code = ns["run_capture"]("definitely_not_a_command_xyz")
+        self.assertEqual(code, 127)
+        self.assertEqual(out, "")
+        self.assertEqual(shell.executor._last_exit_code, 127)
+
+
+class TestSequentialCommands(unittest.TestCase):
+    """`cmd1; cmd2` runs segments in order, each with its own redirects."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+
+    def test_two_commands(self):
+        out, code = self.shell._run_and_capture("echo a; echo b")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "a\nb")
+
+    def test_all_segments_run(self):
+        out, code = self.shell._run_and_capture("false; echo after")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "after")
+
+    def test_quoted_semicolon_literal(self):
+        out, code = self.shell._run_and_capture('echo "a; b"')
+        self.assertEqual(out.strip(), "a; b")
+
+    def test_with_conditional_segment(self):
+        out, code = self.shell._run_and_capture("true && echo b; echo c")
+        self.assertEqual(out.strip(), "b\nc")
+
+    def test_per_segment_redirect(self):
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
+            path = f.name
+        try:
+            out, code = self.shell._run_and_capture(f"echo hi > {path}; cat {path}")
+            self.assertEqual(code, 0)
+            self.assertEqual(out.strip(), "hi")
+        finally:
+            os.unlink(path)
+
+    def test_semicolon_still_python_for_valid_python(self):
+        """`x = 1; y = 2` is valid Python and runs as Python."""
+        self.shell._eval("x = 1; y = 2")
+        self.assertEqual(self.shell._eval("x + y"), 3)
+
+
+class TestFinishedJobPruning(unittest.TestCase):
+    """Finished background jobs are dropped with a bash-style notice."""
+
+    def test_done_notice_and_removal(self):
+        import sys as _sys
+        from contextlib import redirect_stderr
+
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            shell._eval(f'{_sys.executable} -c "pass" &')
+            self.assertEqual(len(shell.executor._jobs), 1)
+            shell.executor._jobs[0]["procs"][0].wait()
+            shell._eval("true")
+        self.assertEqual(shell.executor._jobs, [])
+        self.assertIn("Done", err.getvalue())
+
+
 class TestModuleEntryPoint(unittest.TestCase):
     """python -m pyshell propagates main()'s exit code."""
 

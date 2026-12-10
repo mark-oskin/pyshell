@@ -144,9 +144,9 @@ pyshell reads one **logical line** per command. Each time you press Enter, one p
 
 | Situation | How to continue |
 |-----------|-----------------|
-| Pure Python (`for`, `def`, `if`, …) | After a header ending in `:`, pyshell usually shows `...` for the body automatically. |
-| Unclosed quotes or brackets | Automatic `...` until delimiters balance. |
-| Explicit line split | End the line with `\`; the next prompt is `...`. |
+| Pure Python (`for`, `def`, `if`, …) | After a header ending in `:`, pyshell shows `...` for the body; the block ends at a blank line or at your first line typed back at the header's indentation (e.g. your next command). |
+| Unclosed quotes or brackets | Automatic `...` until delimiters balance. A command line with a stray quote (`echo don't`) runs as-is — the quote is an argument. |
+| Explicit line split | End the line with `\`; the next prompt is `...`. After a complete statement, block header, or shell operator the `\` means "more input"; after an incomplete expression it acts as a Python line continuation. |
 | Shell command `\|` multiline Python | The line is a pipeline, not pure Python — use `\` at the end of **every** line until the full pipeline is typed (including right after `\|`). |
 
 Pure Python (automatic `...` after `:`):

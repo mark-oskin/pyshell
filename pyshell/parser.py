@@ -310,6 +310,56 @@ def has_conditional(line: str) -> bool:
     return False
 
 
+def split_sequential(line: str) -> list[str]:
+    """Split line by unquoted top-level ';' into raw segments.
+
+    Segments keep their quotes and backslash escapes; empty segments are
+    dropped. Used for ``cmd1; cmd2`` command lists — the outermost grammar
+    construct, split before conditionals and pipelines.
+
+    Args:
+        line: Input line (e.g. "echo a; echo b").
+
+    Returns:
+        List of raw segment strings.
+    """
+    segments: list[str] = []
+    current: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(line)
+    while i < n:
+        c = line[i]
+        if quote:
+            if c == "\\" and quote == '"' and i + 1 < n:
+                current.append(line[i : i + 2])
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+            current.append(c)
+            i += 1
+            continue
+        if c in ("'", '"'):
+            quote = c
+            current.append(c)
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            current.append(line[i : i + 2])
+            i += 2
+            continue
+        if c == ";":
+            segments.append("".join(current).strip())
+            current = []
+            i += 1
+            continue
+        current.append(c)
+        i += 1
+    segments.append("".join(current).strip())
+    return [s for s in segments if s]
+
+
 def split_conditional(line: str) -> list[tuple[str, str | None]]:
     """Split line by unquoted && and || into segments and connectors.
 
