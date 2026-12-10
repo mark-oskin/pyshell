@@ -313,3 +313,47 @@ class TestCommentAwareSplitting(unittest.TestCase):
         self.assertEqual(
             split_sequential('echo "a # b"; c'), ['echo "a # b"', "c"]
         )
+
+
+class TestEscapedOperatorSplitting(unittest.TestCase):
+    """Escaped operators are literal text: splitters must not act on them."""
+
+    def test_is_operator_ignores_escaped_semicolon(self):
+        from pyshell.tokenizer import is_operator, tokenize
+        escaped = [w for w in tokenize("echo a \; b") if str(w) == ";"]
+        self.assertEqual(len(escaped), 1)
+        self.assertFalse(is_operator(escaped[0], ";"))
+        plain = [w for w in tokenize("echo a; b") if str(w) == ";"]
+        self.assertTrue(is_operator(plain[0], ";"))
+
+    def test_is_operator_ignores_escaped_pipe(self):
+        from pyshell.tokenizer import is_operator, tokenize
+        escaped = [w for w in tokenize("echo a \\| b") if str(w) == "|"]
+        self.assertFalse(is_operator(escaped[0], "|"))
+
+    def test_has_conditional_ignores_escaped(self):
+        self.assertFalse(has_conditional("echo a \\&\\& echo b"))
+        self.assertTrue(has_conditional("echo a && echo b"))
+
+    def test_split_conditional_ignores_escaped(self):
+        line = "echo a \\&\\& echo b"
+        self.assertEqual(split_conditional(line), [(line, None)])
+
+    def test_split_conditional_plain_still_splits(self):
+        self.assertEqual(
+            split_conditional("echo a && echo b"),
+            [("echo a", "&&"), ("echo b", None)],
+        )
+
+    def test_split_pipeline_ignores_escaped_pipe(self):
+        segs = _split_pipeline("echo a \\| b | wc")
+        self.assertEqual(segs, ["echo a \\| b", "wc"])
+
+    def test_split_conditional_escaped_quote_keeps_region(self):
+        # \" inside double quotes must not end the quoted region, so the
+        # && inside quotes is not a connector.
+        line = 'echo "a\\" && b" && c'
+        self.assertEqual(
+            split_conditional(line),
+            [('echo "a\\" && b"', "&&"), ("c", None)],
+        )

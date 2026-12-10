@@ -1188,3 +1188,144 @@ class TestLargeOutputNoDeadlock(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("OK True True", proc.stdout)
+
+
+class TestEscapedOperators(unittest.TestCase):
+    """Backslash-escaped operators are literal arguments, never operators."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+
+    def test_escaped_semicolon_is_literal(self):
+        # Regression: an escaped ';' used to recurse forever (detection fired
+        # on the escaped word, split_sequential refused to split it).
+        out, code = self.shell._run_and_capture("echo a \\; b")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "a ; b")
+
+    def test_escaped_pipe_is_literal(self):
+        out, code = self.shell._run_and_capture("echo a \\| b")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "a | b")
+
+    def test_escaped_trailing_ampersand_is_literal(self):
+        out, code = self.shell._run_and_capture("echo x \\&")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "x &")
+        self.assertEqual(self.shell.executor.get_jobs(), [])
+
+    def test_unescaped_operators_still_act(self):
+        out, code = self.shell._run_and_capture("echo a; echo b")
+        self.assertEqual(out.strip(), "a\nb")
+        out, _ = self.shell._run_and_capture("echo a | cat")
+        self.assertEqual(out.strip(), "a")
+
+
+class TestRedirectErrors(unittest.TestCase):
+    """A failed redirect open reports cleanly and closes what it opened."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+
+    def test_unwritable_stdout_redirect(self):
+        from contextlib import redirect_stderr
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out, code = self.shell._run_and_capture("echo hi > /no_such_dir_xyz/f.txt")
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("No such file or directory", err.getvalue())
+        self.assertIn("/no_such_dir_xyz/f.txt", err.getvalue())
+
+    def test_unwritable_stderr_redirect(self):
+        from contextlib import redirect_stderr
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out, code = self.shell._run_and_capture("echo hi 2> /no_such_dir_xyz/f.txt")
+        self.assertEqual(code, 1)
+        self.assertIn("No such file or directory", err.getvalue())
+
+    def test_partial_redirect_set_closed_on_failure(self):
+        """`> ok 2> bad` must not leak the already-opened ok.txt fd."""
+        if os.name == "nt":
+            self.skipTest("/dev/fd counting is POSIX-only")
+        with tempfile.TemporaryDirectory() as d:
+            good = os.path.join(d, "ok.txt")
+            bad = os.path.join(d, "no_dir", "f.txt")
+            from contextlib import redirect_stderr
+            before = len(os.listdir("/dev/fd"))
+            with redirect_stderr(io.StringIO()):
+                for _ in range(3):
+                    _, code = self.shell._run_and_capture(f"echo hi > {good} 2> {bad}")
+                    self.assertEqual(code, 1)
+            after = len(os.listdir("/dev/fd"))
+            self.assertLessEqual(after - before, 1)
+
+
+class TestSubstitutionSafety(unittest.TestCase):
+    """Command-substitution output is not re-parsed as shell syntax."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+
+    @staticmethod
+    def _py(code):
+        import sys as _sys
+        py = _sys.executable.replace("\\", "/")
+        return f'{py} -c "{code}"'
+
+    def test_output_with_semicolon_is_literal(self):
+        # Regression: the ';' in the output was re-tokenized as a command
+        # separator, producing a NameError instead of printing "x;y".
+        inner = self._py("print(';')")
+        out, code = self.shell._run_and_capture("echo x$(" + inner + ")y")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "x;y")
+
+    def test_quoted_paren_in_dollar_paren(self):
+        # Regression: the $( scan was not quote-aware; the ')' inside the
+        # inner single quotes ended the substitution early.
+        inner = self._py("print('a)b')")
+        out, code = self.shell._run_and_capture("echo $(" + inner + ")")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "a)b")
+
+    def test_quoted_paren_inside_double_quotes(self):
+        inner = self._py("print('a)b')")
+        out, _ = self.shell._run_and_capture('echo "$(' + inner + ')"')
+        self.assertEqual(out.strip(), "a)b")
+
+    def test_output_variable_not_reexpanded(self):
+        dollar = chr(36)
+        py = self._py("x").split(" -c")[0]
+        inner = py + " -c 'print(\"" + dollar + "NO_SUCH_VAR_XYZ\")'"
+        out, _ = self.shell._run_and_capture("echo $(" + inner + ")")
+        self.assertEqual(out.strip(), dollar + "NO_SUCH_VAR_XYZ")
+
+
+class TestCdMissingDir(unittest.TestCase):
+    """cd to a missing relative dir raises FileNotFoundError, not TypeError."""
+
+    def test_cd_missing_relative_dir(self):
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        with self.assertRaises(FileNotFoundError):
+            shell._eval("cd no_such_dir_xyz_123")
+
+
+class TestCLIEmptyMinusC(unittest.TestCase):
+    """`pyshell -c ""` runs the empty command and exits 0 (no REPL)."""
+
+    def test_c_empty_string_exits_zero(self):
+        with unittest.mock.patch("sys.argv", ["pyshell", "-c", ""]):
+            with unittest.mock.patch.object(
+                Shell, "run", side_effect=AssertionError("REPL should not start")
+            ):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    code = main()
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), "")

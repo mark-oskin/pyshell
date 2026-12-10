@@ -32,7 +32,7 @@ pyshell is a command-line shell that accepts both **Python-like code** and **she
 
 1. **shell**: User input → `_read_line()` (prompt_toolkit on TTYs) → optional continuation until `_line_complete()` (backslash, unclosed delimiters, Python block header).
 2. **shell**: `_eval(line)` → alias expansion → subshell check → `_wants_python(line)` (AST-aware dispatch) → `run_python` or `_run_shell_line`.
-3. **shell**: `_run_shell_line` expands command substitution, then `parse_redirects(line)` yields `(argv, redirects, background)`; `;` lists go to `_eval_sequential` (each segment re-dispatched via `_eval_one`), `&&`/`||` to `_eval_conditional`, unquoted `|` to `run_pipeline`, otherwise `run_command`.
+3. **shell**: `_run_shell_line` expands command substitution (output is protected from re-tokenization — see **_protect_substitution_output**), then `parse_redirects(line)` yields `(argv, redirects, background)`; `;` lists go to `_eval_sequential` (each segment re-dispatched via `_eval_one`), `&&`/`||` to `_eval_conditional`, unquoted, unescaped `|` to `run_pipeline`, otherwise `run_command`. Operator detection goes through **tokenizer.is_operator** / **is_plain_word**, so backslash-escaped operators (`\;`, `\|`, `\&`) are literal arguments, never operators.
 4. **executor**: For Python: `run_python(source, line)` (AST parse, eval/exec in namespace). For command: `run_command(argv, redirects, background)`. For pipeline: `run_pipeline(segments, redirects, background)`.
 5. **executor**: Commands: expand argv and redirect paths (expansion, quote-aware), resolve builtins vs PATH, apply redirects (`_apply_redirects`), run subprocess or builtin; set `_last_exit_code`.
 6. **shell**: Result printed if non-empty; line added to history; loop continues.
@@ -66,8 +66,8 @@ Consequences: `total` (a variable) → Python; `ls -la` → command; `a + b` →
 
 ### 3.3 Conditionals and pipelines
 
-- **parser.has_conditional** / **split_conditional**: Split by unquoted `&&` and `||`; segments are raw text (quotes preserved) and re-dispatched individually (a segment may be Python). bash semantics: a segment runs only when the connector before it agrees with the last *executed* segment's status, so `false && echo A || echo B` runs `echo B`. All splitting scanners (`split_conditional`, `split_sequential`, `_split_pipeline`) stop at a `#` comment (**tokenizer.is_comment_at**), so operators inside comments never split or execute.
-- **parser._split_pipeline**: Split by unquoted `|`; each segment is a command line. Executor runs stages in a pipeline with pipes between them. When **segment_sources** text for a stage classifies as Python (**parse_line**), that stage runs via **executor._run_python_pipeline_stage** instead of a subprocess. `true`/`false` stages are no-ops; on Windows the `ls`/`dir`/`cat`/`echo` builtins work as stages too.
+- **parser.has_conditional** / **split_conditional**: Split by unquoted, unescaped `&&` and `||`; segments are raw text (quotes and backslash escapes preserved) and re-dispatched individually (a segment may be Python). bash semantics: a segment runs only when the connector before it agrees with the last *executed* segment's status, so `false && echo A || echo B` runs `echo B`. All splitting scanners (`split_conditional`, `split_sequential`, `_split_pipeline`) honor backslash escapes outside quotes (and escape pairs inside double quotes — an escaped `\"` does not end the quoted region), and stop at a `#` comment (**tokenizer.is_comment_at**), so operators inside comments never split or execute.
+- **parser._split_pipeline**: Split by unquoted, unescaped `|`; each segment is a command line. Executor runs stages in a pipeline with pipes between them. When **segment_sources** text for a stage classifies as Python (**parse_line**), that stage runs via **executor._run_python_pipeline_stage** instead of a subprocess. `true`/`false` stages are no-ops; on Windows the `ls`/`dir`/`cat`/`echo` builtins work as stages too.
 
 ---
 
@@ -84,7 +84,7 @@ Consequences: `total` (a variable) → Python; `ls -la` → command; `a + b` →
 
 ### 4.3 Redirects
 
-- **executor._apply_redirects**: Opens files for `>`, `>>`, `1>`, `1>>`, `<`, `2>`, `2>>`; for `<<<` creates a pipe, writes string + newline, passes read end as stdin. Redirects are honored **in order**: `2>&1` records what stdout was at that position, so `cmd 2>&1 > f` sends stderr to the terminal and stdout to `f`, while `cmd > f 2>&1` sends both to `f`; a later `2>` file overrides an earlier `2>&1`. Unknown fd forms print a warning. Caller attaches these to subprocess or builtin output.
+- **executor._apply_redirects**: Opens files for `>`, `>>`, `1>`, `1>>`, `<`, `2>`, `2>>`; for `<<<` creates a pipe, writes string + newline, passes read end as stdin. Redirects are honored **in order**: `2>&1` records what stdout was at that position, so `cmd 2>&1 > f` sends stderr to the terminal and stdout to `f`, while `cmd > f 2>&1` sends both to `f`; a later `2>` file overrides an earlier `2>&1`. Unknown fd forms print a warning. Caller attaches these to subprocess or builtin output. On a failed open (bad path, permission), every stream already opened for the set is closed before the `OSError` is re-raised; callers report it via **_report_redirect_error** (bash-style `pyshell: <target>: <strerror>`), set exit code 1, and abort the command.
 
 ### 4.4 Pipelines and jobs
 

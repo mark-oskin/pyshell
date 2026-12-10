@@ -69,6 +69,8 @@ Exposed as `shell` in the Python namespace. **Script API** for Python code and p
 | **_line_complete(line)** → bool | False when the line ends with `\`, has unclosed delimiters, or is a Python block header missing its body. |
 | **_iter_script_lines(content)** | Iterator of logical lines for scripts/`.pyshellrc`/`source` files: backslash strip/keep per module function `_newline_continuation`, and block headers accumulate while lines stay indented deeper (first dedented line ends the block and is re-processed). |
 | **_capture_substitution(sub)** → str | Run one command substitution with a recursion guard; return its stdout. |
+| **_expand_command_substitution(line)** → str | Replace ``$(...)`` / backtick substitutions (quote-aware ``$( )`` scan); output is passed through **_protect_substitution_output** so syntax characters in it are not re-parsed as operators or re-expanded. |
+| **_protect_substitution_output(text, in_dq)** → str | Make substitution output survive re-tokenization literally: escape ``\\``, ``"``, ``$``, backtick inside double quotes; single-quote-wrap outside when the text contains shell syntax chars (otherwise spliced verbatim so word splitting/globbing still apply). |
 | **get_history()** → list[str] | Return history list (for history builtin). |
 | **request_exit(code)** | Set _running=False and raise SystemExit. |
 
@@ -98,7 +100,8 @@ Embedded `\n` from recalled history skips all of this. Pipeline lines with unquo
 |----------|-------------|
 | **Word** | ``str`` subclass carrying ``quote`` (``""``/``"'"``/``'"'``) and ``esc`` (per-character escape mask, ``"l"`` = literal). Compares equal to plain strings. |
 | **tokenize(line)** → list[Word] | Split into words: strips quotes (recording context), resolves backslash escapes outside single quotes, splits operators (``\|``, ``\|\|``, ``&&``, ``&``, ``>``, ``>>``, ``<``, ``<<<``, fd forms) regardless of spacing, drops ``#`` comments that start a word. |
-| **is_operator(word, text)** → bool | True when ``word`` is the unquoted operator ``text``. |
+| **is_plain_word(word)** → bool | True when ``word`` carries no quote or backslash-escape context (plain ``str`` items count as plain). Operators act only on plain words. |
+| **is_operator(word, text)** → bool | True when ``word`` is the unquoted, unescaped operator ``text`` (a word produced from backslash escapes is a literal argument, never an operator). |
 | **is_comment_at(line, i)** → bool | True when ``line[i]`` is a ``#`` starting a comment (line start, after whitespace, or after an operator; callers must be outside quotes). |
 | **has_top_level_shell_op(line)** → bool | True when the line has an unquoted top-level ``\|``, ``&&``, ``\|\|``, or trailing ``&`` (quotes, triple-quoted strings, comments, and bracketed regions skipped; redirects deliberately excluded). |
 
@@ -118,9 +121,9 @@ Constants: **QUOTE_NONE/QUOTE_SINGLE/QUOTE_DOUBLE**, **PIPE/PIPE_OR/AND_AND/BACK
 | **_is_shell_command_expression(line)** → bool | True when ast parses the line as a simple expression like ``ls -la`` (shell flags); False when bare Python operators appear between words. |
 | **has_unquoted_redirect_or_background(line)** → bool | True if redirect tokens or trailing & outside quotes (tokenizer-based; malformed input does not raise). |
 | **_pipe_not_inside_quotes(line)** → bool | True if unquoted \| present. |
-| **_split_pipeline(line)** → list[str] | Split by \| respecting quotes; segment strings. |
-| **has_conditional(line)** → bool | True if unquoted && or \|\|. |
-| **split_conditional(line)** → list[tuple] | Split by &&/\|\|; [(segment, connector), ...]; segments are raw text (quotes preserved). |
+| **_split_pipeline(line)** → list[str] | Split by unquoted, unescaped \| respecting quotes and backslash escapes (escape pairs preserved in segment text); segment strings. |
+| **has_conditional(line)** → bool | True if unquoted, unescaped && or \|\|. |
+| **split_conditional(line)** → list[tuple] | Split by unquoted, unescaped &&/\|\|; [(segment, connector), ...]; segments are raw text (quotes and backslash escapes preserved). |
 | **split_sequential(line)** → list[str] | Split by unquoted top-level `;` into raw segments; empty segments dropped. |
 | **parse_redirects(line)** → tuple | (argv, redirects, background). argv words are **Word**; redirects: (op, target Word or None). Operators split regardless of spacing; dangling operators and ``<<`` (heredoc, unsupported) stay in argv. |
 | **_split_command(line)** → list[Word] | Wrapper for **tokenizer.tokenize**. |
@@ -178,7 +181,8 @@ Constants: **QUOTE_NONE/QUOTE_SINGLE/QUOTE_DOUBLE**, **PIPE/PIPE_OR/AND_AND/BACK
 | **_safe_stdin()** | stdin for subprocess; DEVNULL if no fileno. |
 | **_join_process_group(pgid)** | preexec_fn factory: background pipeline stages join the job's process group. |
 | **_has_fileno(stream)** → bool | True if stream has fileno(). |
-| **_apply_redirects(redirects)** → tuple | (stdout_f, stderr_f, stdin_f, stderr_to_stdout). Honors redirect order (bash semantics for ``2>&1`` vs ``>``); unknown fd forms warn and are ignored. |
+| **_apply_redirects(redirects)** → tuple | (stdout_f, stderr_f, stdin_f, stderr_to_stdout). Honors redirect order (bash semantics for ``2>&1`` vs ``>``); unknown fd forms warn and are ignored. On a failed open, closes every stream already opened for the set and re-raises **OSError** (callers report via **_report_redirect_error** and exit 1). |
+| **_report_redirect_error(e)** | Print a bash-style error (``pyshell: <target>: <strerror>``) for a failed redirect open. |
 | **_run_builtin_jobs(jobs)** | Print job list (id, pid, status, cmd). |
 | **_run_builtin_fg(jobs, set_exit_code, job_spec)** | Bring job to foreground; job_spec None or '%n'. |
 | **_run_builtin_bg(jobs, job_spec)** | Resume stopped job in background; returns 'ok'\|'no_job'\|'not_stopped'. |
@@ -219,7 +223,7 @@ Command PATH resolution lives in **pyshell.command_resolve** (see below).
 
 | Function | Description |
 |----------|-------------|
-| **run_mkdir(argv)** → bool | Create dirs; -p for parents. Return True if all ok. |
+| **run_mkdir(argv)** → bool | Create dirs; -p for parents. Return True if all ok; False (with a stderr message) on unrecognized options or missing operands. |
 | **run_cat(argv)** → str | Print file contents (Windows builtin). |
 | **run_echo(argv)** → str | Print args; -n = no newline (Windows builtin). |
 | **run_ls_dir(argv)** → str | List directory like ls (Windows builtin). |

@@ -214,9 +214,20 @@ def tokenize(line: str) -> list[Word]:
     return words
 
 
+def is_plain_word(word: Word) -> bool:
+    """True when ``word`` carries no quote or backslash-escape context.
+
+    Operators (``|``, ``;``, ``&``, redirects) act only when written bare:
+    a word produced from backslash escapes (``\\;``, ``\\|``, ``\\&``, ``2\\>``)
+    is a literal argument, never an operator. Plain ``str`` items (no quote /
+    esc attributes) count as plain.
+    """
+    return not getattr(word, "quote", "") and _LITERAL not in getattr(word, "esc", "")
+
+
 def is_operator(word: Word, text: str) -> bool:
-    """True when ``word`` is the unquoted operator ``text``."""
-    return not word.quote and word == text
+    """True when ``word`` is the unquoted, unescaped operator ``text``."""
+    return is_plain_word(word) and word == text
 
 
 def is_comment_at(line: str, i: int) -> bool:

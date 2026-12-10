@@ -24,6 +24,7 @@ from pyshell.tokenizer import (
     has_top_level_shell_op,  # re-exported for convenience
     is_comment_at,
     is_operator,
+    is_plain_word,
     tokenize,
 )
 
@@ -235,7 +236,12 @@ def _pipe_not_inside_quotes(line: str) -> bool:
 
 
 def _split_pipeline(line: str) -> list[str]:
-    """Split line by unquoted | into pipeline segment strings.
+    """Split line by unquoted, unescaped | into pipeline segment strings.
+
+    Backslash escapes are preserved in the segment text (``\\|`` stays a
+    literal argument, not a split point); inside single quotes every
+    character is literal, inside double quotes escape pairs are kept so the
+    segment re-tokenizes identically.
 
     Args:
         line: Full pipeline line (e.g. "cmd1 | cmd2").
@@ -251,8 +257,8 @@ def _split_pipeline(line: str) -> list[str]:
     while i < n:
         c = line[i]
         if quote:
-            if c == "\\" and i + 1 < n:
-                current.append(line[i + 1])
+            if c == "\\" and quote == '"' and i + 1 < n:
+                current.append(line[i : i + 2])
                 i += 2
                 continue
             if c == quote:
@@ -267,6 +273,10 @@ def _split_pipeline(line: str) -> list[str]:
             quote = c
             current.append(c)
             i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            current.append(line[i : i + 2])
+            i += 2
             continue
         if is_comment_at(line, i):
             break  # comment: the rest of the line cannot split
@@ -283,13 +293,13 @@ def _split_pipeline(line: str) -> list[str]:
 
 
 def has_conditional(line: str) -> bool:
-    """Return True if the line contains unquoted && or ||.
+    """Return True if the line contains unquoted, unescaped && or ||.
 
     Args:
         line: Input line.
 
     Returns:
-        True if at least one && or || is outside quotes.
+        True if at least one && or || is outside quotes and not backslash-escaped.
     """
     quote: str | None = None
     i = 0
@@ -297,9 +307,15 @@ def has_conditional(line: str) -> bool:
     while i < n:
         c = line[i]
         if quote:
+            if c == "\\" and quote == '"' and i + 1 < n:
+                i += 2
+                continue
             if c == quote:
                 quote = None
             i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            i += 2
             continue
         if c in ("'", '"'):
             quote = c
@@ -366,7 +382,11 @@ def split_sequential(line: str) -> list[str]:
 
 
 def split_conditional(line: str) -> list[tuple[str, str | None]]:
-    """Split line by unquoted && and || into segments and connectors.
+    """Split line by unquoted, unescaped && and || into segments and connectors.
+
+    Backslash escapes are preserved in the segment text so ``\\|``-style
+    literals survive re-tokenization; inside double quotes, escape pairs are
+    kept (an escaped ``\\"`` does not end the quoted region).
 
     Args:
         line: Input line (e.g. "cmd1 && cmd2 || cmd3").
@@ -383,10 +403,18 @@ def split_conditional(line: str) -> list[tuple[str, str | None]]:
     while i < n:
         c = line[i]
         if quote:
+            if c == "\\" and quote == '"' and i + 1 < n:
+                current.append(line[i : i + 2])
+                i += 2
+                continue
             if c == quote:
                 quote = None
             current.append(c)
             i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            current.append(line[i : i + 2])
+            i += 2
             continue
         if c in ("'", '"'):
             quote = c
@@ -438,7 +466,7 @@ def parse_redirects(line: str) -> tuple[list[Word], list[tuple[str, Word | None]
     while i < n:
         w = words[i]
         t = str(w)
-        if not w.quote:
+        if is_plain_word(w):
             if t == BACKGROUND and i == n - 1:
                 background = True
                 i += 1

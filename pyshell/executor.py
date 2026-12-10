@@ -445,7 +445,12 @@ class Executor:
                 print(f"pyshell: {name}: {e}", file=sys.stderr)
                 self._set_exit_code(1)
                 return None
-            stdout_f, stderr_f, stdin_f, _ = _apply_redirects(redirects)
+            try:
+                stdout_f, stderr_f, stdin_f, _ = _apply_redirects(redirects)
+            except OSError as e:
+                _report_redirect_error(e)
+                self._set_exit_code(1)
+                return None
             try:
                 if stdout_f is not None and stdout_f != sys.stdout:
                     stdout_f.write(out)
@@ -468,7 +473,12 @@ class Executor:
                 print(f"pyshell: {name}: {e}", file=sys.stderr)
                 self._set_exit_code(1)
                 return None
-            stdout_f, stderr_f, stdin_f, _ = _apply_redirects(redirects)
+            try:
+                stdout_f, stderr_f, stdin_f, _ = _apply_redirects(redirects)
+            except OSError as e:
+                _report_redirect_error(e)
+                self._set_exit_code(1)
+                return None
             try:
                 if stdout_f is not None and stdout_f != sys.stdout:
                     stdout_f.write(out)
@@ -500,7 +510,12 @@ class Executor:
             self._set_exit_code(127)
             print(f"pyshell: command not found: {name}", file=sys.stderr)
             return None
-        stdout_f, stderr_f, stdin_f, stderr_to_stdout = _apply_redirects(redirects)
+        try:
+            stdout_f, stderr_f, stdin_f, stderr_to_stdout = _apply_redirects(redirects)
+        except OSError as e:
+            _report_redirect_error(e)
+            self._set_exit_code(1)
+            return None
         try:
             if background:
                 # Background job: on Unix, keep in same session but its own process group
@@ -631,7 +646,12 @@ class Executor:
                 )
             else:
                 return self._run_pipeline_background(segments, redirects)
-        stdout_f, stderr_f, stdin_f, stderr_to_stdout = _apply_redirects(redirects)
+        try:
+            stdout_f, stderr_f, stdin_f, stderr_to_stdout = _apply_redirects(redirects)
+        except OSError as e:
+            _report_redirect_error(e)
+            self._set_exit_code(1)
+            return None
         out_target = stdout_f or sys.stdout
         # When capturing (command substitution uses a pipe, not the real stdout), don't pass sys.stderr to Popen (Windows can close it).
         capturing = out_target is not getattr(sys, "__stdout__", sys.stdout) or not _has_fileno(out_target)
@@ -807,7 +827,12 @@ class Executor:
         the first stage, stdout/stderr to the last.
         """
         env = self._get_namespace()
-        stdout_f, stderr_f, stdin_f, stderr_to_stdout = _apply_redirects(redirects)
+        try:
+            stdout_f, stderr_f, stdin_f, stderr_to_stdout = _apply_redirects(redirects)
+        except OSError as e:
+            _report_redirect_error(e)
+            self._set_exit_code(1)
+            return None
         procs: list[Any] = []
         prev_out: Any = None  # previous stage's stdout pipe feeding this stdin
         group_pid: int | None = None  # unix: the job's shared process group
@@ -936,52 +961,82 @@ def _apply_redirects(redirects: Redirects) -> tuple[Any, Any, Any, bool]:
 
     Returns:
         (stdout_f, stderr_f, stdin_f, stderr_to_stdout). Unset streams are None.
+
+    Raises:
+        OSError: if a redirect target cannot be opened. Streams opened for
+            earlier ops in the same list are closed before re-raising, so a
+            partially-applied redirect set never leaks fds. Callers report the
+            error and abort the command with exit code 1 (bash semantics).
     """
     stdout_f: Any = None
     stderr_f: Any = None
     stdin_f: Any = None
+    opened: list[Any] = []  # every stream opened here, for cleanup on failure
     last_stderr_op: str | None = None  # None | "file" | "dup"
     dup_to_terminal = False  # a 2>&1 came before a later stdout redirect
-    for op, path in redirects:
-        if op in (">", "1>"):
-            stdout_f = open(path, "w", encoding="utf-8")
-            if last_stderr_op == "dup":
-                dup_to_terminal = True
-        elif op in (">>", "1>>"):
-            stdout_f = open(path, "a", encoding="utf-8")
-            if last_stderr_op == "dup":
-                dup_to_terminal = True
-        elif op == "<<<":
-            # Here-string: feed string as stdin (path is the content; add
-            # newline like bash). A writer thread keeps large content from
-            # blocking when nothing has read the pipe yet.
-            rfd, wfd = os.pipe()
-            content = (path or "") + "\n"
+    try:
+        for op, path in redirects:
+            if op in (">", "1>"):
+                stdout_f = open(path, "w", encoding="utf-8")
+                opened.append(stdout_f)
+                if last_stderr_op == "dup":
+                    dup_to_terminal = True
+            elif op in (">>", "1>>"):
+                stdout_f = open(path, "a", encoding="utf-8")
+                opened.append(stdout_f)
+                if last_stderr_op == "dup":
+                    dup_to_terminal = True
+            elif op == "<<<":
+                # Here-string: feed string as stdin (path is the content; add
+                # newline like bash). A writer thread keeps large content from
+                # blocking when nothing has read the pipe yet.
+                rfd, wfd = os.pipe()
+                content = (path or "") + "\n"
 
-            def write_content(content: str = content, wfd: int = wfd) -> None:
-                try:
-                    with open(wfd, "w", encoding="utf-8") as w:
-                        w.write(content)
-                except OSError:
-                    pass
+                def write_content(content: str = content, wfd: int = wfd) -> None:
+                    try:
+                        with open(wfd, "w", encoding="utf-8") as w:
+                            w.write(content)
+                    except OSError:
+                        pass
 
-            threading.Thread(target=write_content, daemon=True).start()
-            stdin_f = open(rfd, "r", encoding="utf-8")
-        elif op == "<":
-            stdin_f = open(path, "r", encoding="utf-8")
-        elif op == "2>":
-            stderr_f = open(path, "w", encoding="utf-8")
-            last_stderr_op = "file"
-        elif op == "2>>":
-            stderr_f = open(path, "a", encoding="utf-8")
-            last_stderr_op = "file"
-        elif op == "2>&1":
-            last_stderr_op = "dup"
-            dup_to_terminal = False
-        else:
-            print(f"pyshell: warning: unsupported redirect: {op}", file=sys.stderr)
+                threading.Thread(target=write_content, daemon=True).start()
+                stdin_f = open(rfd, "r", encoding="utf-8")
+                opened.append(stdin_f)
+            elif op == "<":
+                stdin_f = open(path, "r", encoding="utf-8")
+                opened.append(stdin_f)
+            elif op == "2>":
+                stderr_f = open(path, "w", encoding="utf-8")
+                opened.append(stderr_f)
+                last_stderr_op = "file"
+            elif op == "2>>":
+                stderr_f = open(path, "a", encoding="utf-8")
+                opened.append(stderr_f)
+                last_stderr_op = "file"
+            elif op == "2>&1":
+                last_stderr_op = "dup"
+                dup_to_terminal = False
+            else:
+                print(f"pyshell: warning: unsupported redirect: {op}", file=sys.stderr)
+    except OSError:
+        for f in opened:
+            try:
+                f.close()
+            except OSError:
+                pass
+        raise
     stderr_to_stdout = last_stderr_op == "dup" and not dup_to_terminal
     return (stdout_f, stderr_f, stdin_f, stderr_to_stdout)
+
+
+def _report_redirect_error(e: OSError) -> None:
+    """Print a bash-style error for a failed redirect open."""
+    fname = getattr(e, "filename", None)
+    if fname and e.strerror:
+        print(f"pyshell: {fname}: {e.strerror}", file=sys.stderr)
+    else:
+        print(f"pyshell: {e}", file=sys.stderr)
 
 
 def _job_control_available() -> bool:

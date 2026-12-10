@@ -20,13 +20,41 @@ from pyshell.parser import (
     is_complete_python,
     _split_pipeline,
 )
-from pyshell.tokenizer import has_top_level_shell_op
+from pyshell.tokenizer import has_top_level_shell_op, is_operator
 from pyshell.executor import Executor, BUILTIN_NAMES
 from pyshell.command_resolve import lookup_command
 
 # Characters that mark the first word of a line as Python syntax rather than
 # a command name (os.path.basename("pyshell/x.py"), [x for x in xs], ...).
 _PYTHON_SYNTAX_CHARS = frozenset("()[]{}\"'`,;")
+
+# Characters that the tokenizer / expansion passes re-interpret as syntax.
+# Command-substitution output containing one of these must not be spliced
+# into the line verbatim (it would be re-parsed as operators, comments, or
+# further expansions); it is quoted instead (see _protect_substitution_output).
+_SUBST_SYNTAX_CHARS = frozenset(";'\"`()<>|&\\$#~")
+
+
+def _protect_substitution_output(text: str, in_dq: bool) -> str:
+    """Return command-substitution output in a form that survives re-tokenization.
+
+    Inside double quotes, escape the four characters the tokenizer acts on
+    (``\\``, ``"``, ``$``, backtick); everything else there is already literal.
+    Outside double quotes, wrap in single quotes (with the ``'\\''`` trick for
+    embedded quotes) when the output contains shell syntax characters; output
+    without them splices through verbatim so ordinary word splitting and glob
+    expansion still apply (bash-like for unquoted substitution).
+    """
+    if in_dq:
+        return (
+            text.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("$", "\\$")
+            .replace("`", "\\`")
+        )
+    if any(ch in _SUBST_SYNTAX_CHARS for ch in text):
+        return "'" + text.replace("'", "'\\''") + "'"
+    return text
 
 
 def _first_word(line: str) -> str | None:
@@ -137,7 +165,7 @@ def main() -> int:
         script_path = a
         script_args = argv[i + 1 :]
         break
-    if cmd_c:
+    if cmd_c is not None:
         shell = Shell()
         shell.executor.set_exit_callback(shell.request_exit)
         shell.executor.set_history_callback(shell.get_history)
@@ -855,8 +883,12 @@ class Shell:
 
         Single-quoted regions are literal (no substitution, bash-style);
         substitutions inside double quotes do expand. Backslash escapes are
-        preserved. A recursion guard (max depth 5) stops runaway nesting;
-        expanded output is not re-scanned.
+        preserved, and the $(...) scan skips quoted regions and escapes so a
+        paren inside quotes does not end the substitution early. A recursion
+        guard (max depth 5) stops runaway nesting; captured output is passed
+        through _protect_substitution_output so syntax characters in it are
+        not re-parsed as operators (or re-expanded) when the line is
+        tokenized.
         """
         if depth > 5 or self._subst_depth > 5:
             return line
@@ -883,27 +915,51 @@ class Shell:
                 i += 1
                 continue
             if c == "`":
-                j = line.find("`", i + 1)
-                if j == -1:
+                j = i + 1
+                while j < n and line[j] != "`":
+                    if line[j] == "\\" and j + 1 < n:
+                        j += 2
+                    else:
+                        j += 1
+                if j >= n:
                     result.append(c)
                     i += 1
                     continue
                 sub = line[i + 1 : j].strip()
-                result.append(self._capture_substitution(sub).rstrip("\n"))
+                out = self._capture_substitution(sub).rstrip("\n")
+                result.append(_protect_substitution_output(out, in_dq))
                 i = j + 1
                 continue
             if c == "$" and i + 1 < n and line[i + 1] == "(":
                 depth_paren = 1
                 j = i + 2
+                quote: str | None = None
                 while j < n and depth_paren > 0:
-                    if line[j] == "(":
+                    ch = line[j]
+                    if quote is not None:
+                        if ch == "\\" and quote == '"':
+                            j += 2
+                            continue
+                        if ch == quote:
+                            quote = None
+                        j += 1
+                        continue
+                    if ch in ("'", '"'):
+                        quote = ch
+                        j += 1
+                        continue
+                    if ch == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if ch == "(":
                         depth_paren += 1
-                    elif line[j] == ")":
+                    elif ch == ")":
                         depth_paren -= 1
                     j += 1
                 if depth_paren == 0:
                     sub = line[i + 2 : j - 1].strip()
-                    result.append(self._capture_substitution(sub).rstrip("\n"))
+                    out = self._capture_substitution(sub).rstrip("\n")
+                    result.append(_protect_substitution_output(out, in_dq))
                     i = j
                     continue
                 result.append(c)
@@ -1022,10 +1078,14 @@ class Shell:
         if expand_subst:
             line = self._expand_command_substitution(line)
         words, redirects, background = parse_redirects(line)
-        if any(not w.quote and w == ";" for w in words):
+        if any(is_operator(w, ";") for w in words):
             # Command list (`cmd1; cmd2`) is the outermost construct.
             return self._eval_sequential(line)
-        operators = {str(w) for w in words if not w.quote and w in ("|", "||", "&&")}
+        operators = {
+            str(w)
+            for w in words
+            if any(is_operator(w, op) for op in ("|", "||", "&&"))
+        }
         if "||" in operators or "&&" in operators:
             return self._eval_conditional(split_conditional(line))
         if "|" in operators:

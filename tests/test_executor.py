@@ -717,3 +717,40 @@ class TestPipelineRedirects(unittest.TestCase):
                 self.assertEqual(r.read().strip(), "hello")
         finally:
             os.unlink(path)
+
+
+class TestMkdirBuiltin(unittest.TestCase):
+    """mkdir reports unrecognized options and missing operands (exit code 1)."""
+
+    def _run_mkdir(self, argv):
+        from contextlib import redirect_stderr
+        from pyshell.builtins import run_mkdir
+        err = io.StringIO()
+        with redirect_stderr(err):
+            ok = run_mkdir(argv)
+        return ok, err.getvalue()
+
+    def test_unknown_flag_errors(self):
+        ok, err = self._run_mkdir(["mkdir", "--verbose", "x"])
+        self.assertFalse(ok)
+        self.assertIn("unrecognized option", err)
+
+    def test_missing_operand_errors(self):
+        ok, err = self._run_mkdir(["mkdir"])
+        self.assertFalse(ok)
+        self.assertIn("missing operand", err)
+
+    def test_parents_still_creates(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "a", "b")
+            ok, _ = self._run_mkdir(["mkdir", "-p", target])
+            self.assertTrue(ok)
+            self.assertTrue(os.path.isdir(target))
+
+    def test_run_command_sets_exit_code_1(self):
+        from contextlib import redirect_stderr
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        with redirect_stderr(io.StringIO()):
+            ex.run_command(["mkdir", "--bogus", "x"])
+        self.assertEqual(ex._last_exit_code, 1)

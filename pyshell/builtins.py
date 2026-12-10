@@ -156,7 +156,8 @@ def run_mkdir(argv: list[str]) -> bool:
         argv: [ "mkdir", "-p"?, path, ... ].
 
     Returns:
-        True if all directories were created or already existed; False on error.
+        True if all directories were created or already existed; False on
+        error (unknown option or missing operand, reported on stderr).
     """
     args = argv[1:]
     parents = False
@@ -167,10 +168,14 @@ def run_mkdir(argv: list[str]) -> bool:
         if a in ("-p", "--parents"):
             parents = True
         elif a.startswith("-"):
-            pass  # ignore other flags
+            print(f"mkdir: unrecognized option: {a}", file=sys.stderr)
+            return False
         else:
             paths.append(a)
         i += 1
+    if not paths:
+        print("mkdir: missing operand", file=sys.stderr)
+        return False
     ok = True
     for path in paths:
         path = os.path.expanduser(path)
@@ -596,7 +601,9 @@ def run_builtin_command(name: str, args: list[str]) -> str | int | None:
             except FileNotFoundError:
                 # If relative path not found (e.g. "Application Data" from OneDrive),
                 # try under home (e.g. ~/Application Data).
-                if os.sep not in path and os.path.altsep not in (path or ""):
+                # os.path.altsep is None on POSIX — guard before the membership test.
+                has_altsep = os.path.altsep is not None and os.path.altsep in path
+                if os.sep not in path and not has_altsep:
                     home_path = os.path.join(os.path.expanduser("~"), path)
                     if os.path.isdir(home_path):
                         os.chdir(home_path)
