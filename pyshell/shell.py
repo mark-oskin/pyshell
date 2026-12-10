@@ -116,6 +116,10 @@ def main() -> int:
             no_rc = True
             i += 1
             continue
+        if a == "--":
+            # End of options: everything after is a script path.
+            i += 1
+            continue
         if a == "-c":
             if i + 1 >= len(argv):
                 print("pyshell: -c requires an argument", file=sys.stderr)
@@ -662,17 +666,20 @@ class Shell:
     def _read_line(self) -> str | None:
         r"""Read a line with optional continuation (trailing \ and unclosed delimiters)."""
         if self._pending_lines:
-            # A dedented line pushed back while ending a Python block.
-            return self._pending_lines.pop(0)
-        try:
-            prompt = self.executor.get_prompt()
-            line = self._read_editable(prompt)
-            if line is None:
+            # A dedented line pushed back while ending a Python block. Run
+            # it through the same continuation rules as fresh input: it may
+            # itself be a block header or an incomplete line.
+            line = self._pending_lines.pop(0)
+        else:
+            try:
+                prompt = self.executor.get_prompt()
+                line = self._read_editable(prompt)
+                if line is None:
+                    return None
+            except EOFError:
                 return None
-        except EOFError:
-            return None
-        if "\n" in line:
-            return line
+            if "\n" in line:
+                return line
         block_header = python_block_continuation_needed(line)
         # Backslash / unclosed-delimiter continuation. A trailing backslash
         # means either "plain newline" (shell operator, block header, or

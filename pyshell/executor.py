@@ -183,8 +183,11 @@ class Executor:
         for j in self._jobs:
             procs = j.get("procs", [])
             if procs and all(p.poll() is not None for p in procs):
+                rc = procs[0].returncode
+                # bash distinguishes normal exit from death by signal.
+                state = "Terminated" if rc is not None and rc < 0 else "Done"
                 print(
-                    f"[{j['id']}]  Done                    {j.get('cmd', '')}",
+                    f"[{j['id']}]  {state}                    {j.get('cmd', '')}",
                     file=sys.stderr,
                 )
                 continue

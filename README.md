@@ -13,7 +13,8 @@ A command-line shell written in Python with **Python-like syntax**. Use Python e
 - **mkdir -p**: Built-in `mkdir` supports `-p` / `--parents` to create parent directories on all platforms.
 - **Aliases**: `alias ll='ls -la'` then type `ll`; `unalias ll` to remove. Use `alias` with no args to list.
 - **Redirects**: `> file`, `>> file`, `< file`, `<<< string` (here-string), `2> err`, `2>> err`, `2>&1` (e.g. `echo hi > out.txt`, `cat <<< "hello"`).
-- **Background jobs**: End a command (or a whole pipeline) with `&` to run in background; `jobs` to list, `fg` to bring last job to foreground.
+- **Background jobs**: End a command (or a whole pipeline) with `&` to run in background; `jobs` to list, `fg` to bring last job to foreground. Finished jobs are dropped with a `[id] Done`/`Terminated` notice on the next prompt.
+- **Sequential commands**: `cmd1; cmd2` runs each segment in order, each with its own redirects and background flag; the exit code is the last segment's. A `#` that starts a word begins a comment — operators inside it are ignored (bash-style).
 - **Custom prompt**: `prompt(">>> ")` or `prompt("{base} $ ")`; placeholders: `{cwd}`, `{base}`, `{user}`, `{hostname}`, `{time}`, `{exit}`, `{jobs}` (see [Prompt placeholders](#prompt-placeholders)).
 - **Tab completion**: Commands (builtins + PATH), filenames, and variables.
 - **Pipelines**: `cmd1 | cmd2` (e.g. `pwd | cat`). Stages that are valid Python run in the REPL namespace with prior stdout on `sys.stdin` (e.g. `cat file | for line in sys.stdin: ...`). **Python scripts on PATH**: if `program` is not found but `program.py` is, pyshell runs it (``program.`` also resolves to ``program.py``). **History** (persistent in `~/.pyshell_history`) and **last exit code** (`last_exit_code`). **Scripts**: `pyshell script.psh`.

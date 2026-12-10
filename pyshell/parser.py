@@ -22,6 +22,7 @@ from pyshell.tokenizer import (
     REDIRECT_OPS,
     Word,
     has_top_level_shell_op,  # re-exported for convenience
+    is_comment_at,
     is_operator,
     tokenize,
 )
@@ -267,6 +268,8 @@ def _split_pipeline(line: str) -> list[str]:
             current.append(c)
             i += 1
             continue
+        if is_comment_at(line, i):
+            break  # comment: the rest of the line cannot split
         if c == "|":
             segments.append("".join(current).strip())
             current = []
@@ -349,6 +352,8 @@ def split_sequential(line: str) -> list[str]:
             current.append(line[i : i + 2])
             i += 2
             continue
+        if is_comment_at(line, i):
+            break  # comment: the rest of the line cannot split
         if c == ";":
             segments.append("".join(current).strip())
             current = []
@@ -388,6 +393,8 @@ def split_conditional(line: str) -> list[tuple[str, str | None]]:
             current.append(c)
             i += 1
             continue
+        if is_comment_at(line, i):
+            break  # comment: the rest of the line cannot split
         if i + 1 < n and line[i : i + 2] == AND_AND:
             result.append(("".join(current).strip(), AND_AND))
             current = []

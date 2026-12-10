@@ -66,7 +66,7 @@ Consequences: `total` (a variable) → Python; `ls -la` → command; `a + b` →
 
 ### 3.3 Conditionals and pipelines
 
-- **parser.has_conditional** / **split_conditional**: Split by unquoted `&&` and `||`; segments are raw text (quotes preserved) and re-dispatched individually (a segment may be Python). bash semantics: a segment runs only when the connector before it agrees with the last *executed* segment's status, so `false && echo A || echo B` runs `echo B`.
+- **parser.has_conditional** / **split_conditional**: Split by unquoted `&&` and `||`; segments are raw text (quotes preserved) and re-dispatched individually (a segment may be Python). bash semantics: a segment runs only when the connector before it agrees with the last *executed* segment's status, so `false && echo A || echo B` runs `echo B`. All splitting scanners (`split_conditional`, `split_sequential`, `_split_pipeline`) stop at a `#` comment (**tokenizer.is_comment_at**), so operators inside comments never split or execute.
 - **parser._split_pipeline**: Split by unquoted `|`; each segment is a command line. Executor runs stages in a pipeline with pipes between them. When **segment_sources** text for a stage classifies as Python (**parse_line**), that stage runs via **executor._run_python_pipeline_stage** instead of a subprocess. `true`/`false` stages are no-ops; on Windows the `ls`/`dir`/`cat`/`echo` builtins work as stages too.
 
 ---

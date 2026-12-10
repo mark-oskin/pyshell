@@ -219,6 +219,21 @@ def is_operator(word: Word, text: str) -> bool:
     return not word.quote and word == text
 
 
+def is_comment_at(line: str, i: int) -> bool:
+    """True when ``line[i]`` is a ``#`` starting a comment.
+
+    A ``#`` begins a comment at the start of the line or after whitespace or
+    a shell operator (``;``, ``|``, ``&``, ``<``, ``>``) — bash word-start
+    rules. Callers must already be outside quotes.
+    """
+    if line[i] != "#":
+        return False
+    if i == 0:
+        return True
+    prev = line[i - 1]
+    return prev in " \t" or prev in "|&<>;"
+
+
 def has_top_level_shell_op(line: str) -> bool:
     """True when the line has an unquoted top-level ``|``, ``&&``, ``||``, or trailing ``&``.
 
@@ -234,7 +249,7 @@ def has_top_level_shell_op(line: str) -> bool:
     while i < n:
         c = stripped[i]
         if c == "#":
-            if depth == 0 and (i == 0 or stripped[i - 1] in " \t"):
+            if depth == 0 and is_comment_at(stripped, i):
                 return False  # rest of line is a comment
             i += 1
             continue

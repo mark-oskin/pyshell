@@ -1010,6 +1010,69 @@ class TestFinishedJobPruning(unittest.TestCase):
         self.assertEqual(shell.executor._jobs, [])
         self.assertIn("Done", err.getvalue())
 
+    @unittest.skipIf(os.name == "nt", "POSIX signal exit codes")
+    def test_killed_job_shows_terminated(self):
+        import sys as _sys
+        from contextlib import redirect_stderr
+
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            shell._eval(f'{_sys.executable} -c "import time; time.sleep(5)" &')
+            proc = shell.executor._jobs[0]["procs"][0]
+            proc.terminate()
+            proc.wait()
+            shell._eval("true")
+        self.assertIn("Terminated", err.getvalue())
+        self.assertEqual(shell.executor._jobs, [])
+
+
+class TestConsecutiveBlocks(unittest.TestCase):
+    """A pushed-back line that is itself a block header still gets its body."""
+
+    def test_two_blocks_in_a_row(self):
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        entries = [
+            "for i in range(2):",
+            "    print(i)",
+            "if True:",
+            "    print('yes')",
+            "print('end')",
+        ]
+        with unittest.mock.patch.object(shell, "_read_editable", side_effect=entries):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                for _ in range(3):
+                    shell._eval(shell._read_line())
+        self.assertEqual(out.getvalue().strip(), "0\n1\nyes\nend")
+
+
+class TestCommentOperators(unittest.TestCase):
+    """Operators inside # comments neither split nor execute."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+
+    def test_sequential_comment(self):
+        out, code = self.shell._run_and_capture("echo a; # x; y")
+        self.assertEqual(out.strip(), "a")
+        self.assertEqual(code, 0)
+
+    def test_conditional_comment(self):
+        out, code = self.shell._run_and_capture("true && echo b # c && d")
+        self.assertEqual(out.strip(), "b")
+
+    def test_pipeline_comment(self):
+        out, code = self.shell._run_and_capture("echo e | cat # f | g")
+        self.assertEqual(out.strip(), "e")
+
+    def test_quoted_hash_not_comment(self):
+        out, code = self.shell._run_and_capture('echo "a; b # c"')
+        self.assertEqual(out.strip(), "a; b # c")
+
 
 class TestModuleEntryPoint(unittest.TestCase):
     """python -m pyshell propagates main()'s exit code."""

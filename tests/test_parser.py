@@ -292,3 +292,24 @@ class TestSplitSequential(unittest.TestCase):
         self.assertEqual(split_sequential("echo a;;"), ["echo a"])
         self.assertEqual(split_sequential(";echo a"), ["echo a"])
         self.assertEqual(split_sequential(""), [])
+
+
+class TestCommentAwareSplitting(unittest.TestCase):
+    """A # comment ends the line for all splitting scanners."""
+
+    def test_pipeline_comment_not_split(self):
+        self.assertEqual(_split_pipeline("echo e | cat # f | g"), ["echo e", "cat"])
+
+    def test_conditional_comment_not_split(self):
+        self.assertEqual(
+            split_conditional("true && echo b # c && d"),
+            [("true", "&&"), ("echo b", None)],
+        )
+
+    def test_sequential_comment_not_split(self):
+        self.assertEqual(split_sequential("echo a; # x; y"), ["echo a"])
+
+    def test_quoted_hash_not_comment(self):
+        self.assertEqual(
+            split_sequential('echo "a # b"; c'), ['echo "a # b"', "c"]
+        )

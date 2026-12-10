@@ -99,6 +99,7 @@ Embedded `\n` from recalled history skips all of this. Pipeline lines with unquo
 | **Word** | ``str`` subclass carrying ``quote`` (``""``/``"'"``/``'"'``) and ``esc`` (per-character escape mask, ``"l"`` = literal). Compares equal to plain strings. |
 | **tokenize(line)** → list[Word] | Split into words: strips quotes (recording context), resolves backslash escapes outside single quotes, splits operators (``\|``, ``\|\|``, ``&&``, ``&``, ``>``, ``>>``, ``<``, ``<<<``, fd forms) regardless of spacing, drops ``#`` comments that start a word. |
 | **is_operator(word, text)** → bool | True when ``word`` is the unquoted operator ``text``. |
+| **is_comment_at(line, i)** → bool | True when ``line[i]`` is a ``#`` starting a comment (line start, after whitespace, or after an operator; callers must be outside quotes). |
 | **has_top_level_shell_op(line)** → bool | True when the line has an unquoted top-level ``\|``, ``&&``, ``\|\|``, or trailing ``&`` (quotes, triple-quoted strings, comments, and bracketed regions skipped; redirects deliberately excluded). |
 
 Constants: **QUOTE_NONE/QUOTE_SINGLE/QUOTE_DOUBLE**, **PIPE/PIPE_OR/AND_AND/BACKGROUND**, **REDIRECT_OPS**, **FD_REDIRECT_RE**, **FD_DUP_RE**.
