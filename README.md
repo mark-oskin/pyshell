@@ -12,16 +12,16 @@ A command-line shell written in Python with **Python-like syntax**. Use Python e
 - **true / false**: Built-in no-ops that set exit code 0 or 1 (e.g. for `false || echo failed`).
 - **mkdir -p**: Built-in `mkdir` supports `-p` / `--parents` to create parent directories on all platforms.
 - **Aliases**: `alias ll='ls -la'` then type `ll`; `unalias ll` to remove. Use `alias` with no args to list.
-- **Redirects**: `> file`, `>> file`, `< file`, `<<< string` (here-string), `2> err`, `2>> err`, `2>&1` (e.g. `echo hi > out.txt`, `cat <<< "hello"`).
+- **Redirects**: `> file`, `>> file`, `< file`, `<<< string` (here-string), `2> err`, `2>> err`, `2>&1`, `>&2` (e.g. `echo hi > out.txt`, `echo err >&2`, `cat <<< "hello"`). A redirect with no command (`> file`) still creates/truncates the file.
 - **Background jobs**: End a command (or a whole pipeline) with `&` to run in background; `jobs` to list, `fg` to bring last job to foreground. Finished jobs are dropped with a `[id] Done`/`Terminated` notice on the next prompt.
-- **Sequential commands**: `cmd1; cmd2` runs each segment in order, each with its own redirects and background flag; the exit code is the last segment's. A `#` that starts a word begins a comment — operators inside it are ignored (bash-style).
+- **Sequential commands**: `cmd1; cmd2` runs each segment in order, each with its own redirects and background flag; the exit code is the last segment's. A bare `&` also separates (`cmd1 & cmd2` backgrounds the first, like bash). A `#` that starts a word begins a comment — operators inside it are ignored (bash-style).
 - **Custom prompt**: `prompt(">>> ")` or `prompt("{base} $ ")`; placeholders: `{cwd}`, `{base}`, `{user}`, `{hostname}`, `{time}`, `{exit}`, `{jobs}` (see [Prompt placeholders](#prompt-placeholders)).
-- **Tab completion**: Commands (builtins + PATH), filenames, and variables.
-- **Pipelines**: `cmd1 | cmd2` (e.g. `pwd | cat`). Stages that are valid Python run in the REPL namespace with prior stdout on `sys.stdin` (e.g. `cat file | for line in sys.stdin: ...`). **Python scripts on PATH**: if `program` is not found but `program.py` is, pyshell runs it (``program.`` also resolves to ``program.py``). **History** (persistent in `~/.pyshell_history`) and **last exit code** (`last_exit_code`, also `$?`). **Scripts**: `pyshell script.psh` (extra arguments are available to the script as `sys.argv[1:]`).
+- **Tab completion**: Commands (builtins + PATH), filenames (including `~/...` against your home directory), and variables.
+- **Pipelines**: `cmd1 | cmd2` (e.g. `pwd | cat`). Redirects apply per stage (`echo a > f1 | cat > f2`). Builtins work as stages, and `exit` in a stage ends the stage — not the shell (bash runs stages in subshells). Stages that are valid Python run in the REPL namespace with prior stdout on `sys.stdin` (e.g. `cat file | for line in sys.stdin: ...`). **Python scripts on PATH**: if `program` is not found but `program.py` is, pyshell runs it (``program.`` also resolves to ``program.py``). **History** (persistent in `~/.pyshell_history`) and **last exit code** (`last_exit_code`, also `$?`). **Scripts**: `pyshell script.psh` (extra arguments are available to the script as `sys.argv[1:]`).
 - **Startup config**: Put commands or Python in `~/.pyshellrc` or `./.pyshellrc`; they run automatically when the REPL starts.
-- **Glob expansion**: Command arguments like `*.py` or `src/**/*.py` are expanded to matching paths.
+- **Glob expansion**: Command arguments like `*.py` or `src/**/*.py` are expanded to matching paths. A backslash-escaped `*` or `?` (e.g. `a\*`) stays literal while the rest of the word still globs (bash judges each character on its own).
 - **~ expansion**: `~` and `~user` in command arguments expand to home directories (e.g. `cd ~`, `cat ~/.pyshellrc`).
-- **$VAR expansion**: In commands, `$HOME`, `${PATH}`, etc. are expanded from the environment (e.g. `echo $PATH`).
+- **$VAR expansion**: In commands, `$HOME`, `${PATH}`, etc. are expanded from the environment (e.g. `echo $PATH`). Mutating `os.environ` from Python is reflected in later expansions.
 - **Subshell**: Wrap a command in parentheses to run it in a new pyshell process: `( cd /tmp && pwd )`. Changes (e.g. `cd`, variables) inside the subshell do not affect the current shell. Distinct from `$( ... )` (command substitution).
 
 ## Installation
@@ -272,7 +272,7 @@ In Python at the prompt or in `.pyshellrc` / script files, these are available i
 |------|-------------|
 | `run(cmd, *args)` | Run an external command; returns exit code (e.g. `run('ls', '-la')`). |
 | `run_capture(cmd, *args)` | Run a command and return `(stdout, stderr, returncode)` (e.g. `out, err, code = run_capture('git', 'status')`). |
-| `cd(path)` | Change current directory; no args = home. `path` supports `~`. |
+| `cd(path)` | Change current directory; no args = home, `'-'` = previous (`OLDPWD`). `path` supports `~`. |
 | `pwd()` | Return current working directory as a string. |
 | `exit(code=0)` | Exit the shell with the given code. |
 | `env()` | Return the environment as a dict (copy of `os.environ`). |
@@ -343,7 +343,7 @@ The name **`shell`** in the namespace is a helper that lets you run **entire com
 | `shell.kill(*args)` | Send signal to process or job. E.g. `shell.kill('%1')`, `shell.kill('-9', '%1')`. |
 | `shell.exit_code()` | Exit code of the last command or pipeline. |
 | `shell.prompt(template=None)` | Get current prompt, or set it (e.g. `shell.prompt('{base} $ ')`). |
-| `shell.cd(path)` | Change directory; no args = home. |
+| `shell.cd(path)` | Change directory; no args = home, `'-'` = previous (`OLDPWD`). |
 | `shell.pwd()` | Current working directory. |
 | `shell.pushd(path)` | Push cwd onto stack, cd to path; no path = swap with top. |
 | `shell.popd()` | Pop directory from stack and cd to it. |

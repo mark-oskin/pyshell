@@ -1,5 +1,7 @@
 """Tests for pyshell parser: Python vs command classification, pipelines, redirects."""
 
+import os
+import tempfile
 import unittest
 from pyshell.parser import (
     parse_line,
@@ -8,8 +10,8 @@ from pyshell.parser import (
     has_unquoted_redirect_or_background,
     split_conditional,
     split_sequential,
+    split_command_list,
     python_block_continuation_needed,
-    _split_command,
     _split_pipeline,
 )
 
@@ -56,15 +58,34 @@ class TestParseLine(unittest.TestCase):
         self.assertEqual(payload, ["ls", "-la"])
 
     def test_path_qualified_command_not_python(self):
-        """dir/script must run as a shell command, not Python binops."""
-        kind, payload = parse_line("ollama-test/agent --help")
+        """dir/script must run as a shell command, not Python binops.
+
+        A separator-containing word is a path command when its first
+        component is an existing directory.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "ollama-test"))
+            old = os.getcwd()
+            os.chdir(td)
+            try:
+                kind, payload = parse_line("ollama-test/agent --help")
+            finally:
+                os.chdir(old)
         self.assertEqual(kind, "command")
         self.assertEqual(payload, ["ollama-test/agent", "--help"])
 
     def test_single_path_token_is_command(self):
-        kind, payload = parse_line("bin/tool")
+        """./tool is a path command (not Python division) without needing
+        the directory to exist."""
+        kind, payload = parse_line("./tool")
         self.assertEqual(kind, "command")
-        self.assertEqual(payload, ["bin/tool"])
+        self.assertEqual(payload, ["./tool"])
+
+    def test_arithmetic_slash_is_python(self):
+        """1/0 is Python arithmetic: the leading component is not a
+        directory, so it must not be mistaken for a path command."""
+        kind, payload = parse_line("1/0")
+        self.assertEqual(kind, "python")
 
     def test_empty_returns_python(self):
         kind, payload = parse_line("")
@@ -95,15 +116,9 @@ class TestParseLine(unittest.TestCase):
         self.assertEqual(payload[1], ["wc"])
 
     def test_pipe_inside_quotes_not_split(self):
-        # "a|b" is one token; single identifier "a|b" isn't valid, so falls through
-        # Line with = or ( is Python. Here we have no = or (, and "a|b".split() is one part
-        # So _is_single_identifier('echo "a|b"') - split gives ['echo', '"a|b"'] - len 2, so False
-        # Then "=" not in line, "(" not in line, parts[0].isidentifier() -> "echo".isidentifier() True
-        # So we'd return as_command(). And as_command checks "|" in line_stripped - yes
-        # _pipe_not_inside_quotes('echo "a|b"') - we see ", set quote, then a|b, then "
-        # So when we see | we're inside quote, we don't return True. So we return False.
-        # So we don't split pipeline. So we return ("command", _split_command(line))
-        # So payload is ["echo", "a|b"] (the quotes are stripped by _split_command)
+        # The | is inside double quotes, so the tokenizer emits one word
+        # "a|b" and no pipeline split happens: payload is ["echo", "a|b"]
+        # (the tokenizer strips the quotes).
         kind, payload = parse_line('echo "a|b"')
         self.assertEqual(kind, "command")
         self.assertEqual(payload, ["echo", "a|b"])
@@ -133,15 +148,6 @@ class TestPythonBlockContinuation(unittest.TestCase):
 
     def test_complete_line_no_continuation(self):
         self.assertFalse(python_block_continuation_needed("x = 1"))
-
-
-class TestSplitCommand(unittest.TestCase):
-    def test_simple(self):
-        self.assertEqual(_split_command("ls -la"), ["ls", "-la"])
-
-    def test_quotes(self):
-        self.assertEqual(_split_command('echo "hello world"'), ["echo", "hello world"])
-        self.assertEqual(_split_command("echo 'hi'"), ["echo", "hi"])
 
 
 class TestSplitPipeline(unittest.TestCase):
@@ -320,7 +326,7 @@ class TestEscapedOperatorSplitting(unittest.TestCase):
 
     def test_is_operator_ignores_escaped_semicolon(self):
         from pyshell.tokenizer import is_operator, tokenize
-        escaped = [w for w in tokenize("echo a \; b") if str(w) == ";"]
+        escaped = [w for w in tokenize("echo a \\; b") if str(w) == ";"]
         self.assertEqual(len(escaped), 1)
         self.assertFalse(is_operator(escaped[0], ";"))
         plain = [w for w in tokenize("echo a; b") if str(w) == ";"]
@@ -357,3 +363,86 @@ class TestEscapedOperatorSplitting(unittest.TestCase):
             split_conditional(line),
             [('echo "a\\" && b"', "&&"), ("c", None)],
         )
+
+
+class TestSplitCommandList(unittest.TestCase):
+    """split_command_list splits on top-level ';' and bare '&' terminators."""
+
+    def test_semicolon_terminator(self):
+        self.assertEqual(split_command_list("a; b"), [("a", ";"), ("b", None)])
+
+    def test_ampersand_terminator(self):
+        self.assertEqual(
+            split_command_list("echo a & echo b"),
+            [("echo a", "&"), ("echo b", None)],
+        )
+
+    def test_double_ampersand_stays_in_segment(self):
+        """&& is a conditional connector, not a list separator."""
+        self.assertEqual(split_command_list("a && b"), [("a && b", None)])
+
+    def test_double_pipe_stays_in_segment(self):
+        self.assertEqual(split_command_list("a || b"), [("a || b", None)])
+
+    def test_quoted_separators_not_split(self):
+        self.assertEqual(
+            split_command_list('echo "a & b"; c'),
+            [('echo "a & b"', ";"), ("c", None)],
+        )
+
+    def test_quoted_ampersand_not_split(self):
+        self.assertEqual(split_command_list('echo "a & b"'), [('echo "a & b"', None)])
+
+    def test_trailing_ampersand(self):
+        self.assertEqual(split_command_list("cmd &"), [("cmd", "&")])
+
+    def test_mixed_terminators(self):
+        self.assertEqual(
+            split_command_list("a & b; c"),
+            [("a", "&"), ("b", ";"), ("c", None)],
+        )
+
+    def test_escaped_separators_stay_literal(self):
+        line = "echo a \\&\\& echo b"
+        self.assertEqual(split_command_list(line), [(line, None)])
+
+    def test_escaped_bare_ampersand_stays_literal(self):
+        line = "echo a \\& b"
+        self.assertEqual(split_command_list(line), [(line, None)])
+
+    def test_comment_ends_list(self):
+        self.assertEqual(split_command_list("echo a # & b"), [("echo a", None)])
+
+    def test_empty_segments_dropped(self):
+        self.assertEqual(split_command_list("&"), [])
+        self.assertEqual(split_command_list(";;"), [])
+        self.assertEqual(split_command_list(""), [])
+        self.assertEqual(split_command_list("; echo a"), [("echo a", None)])
+
+
+class TestStderrDupParsing(unittest.TestCase):
+    """> &2 and 1>&2 parse as redirects with a None target."""
+
+    def test_stdout_to_stderr(self):
+        argv, redirects, bg = parse_redirects("echo hi >&2")
+        self.assertEqual(argv, ["echo", "hi"])
+        self.assertEqual(redirects, [(">&2", None)])
+        self.assertFalse(bg)
+
+    def test_stdout_to_stderr_explicit_fd(self):
+        _, redirects, _ = parse_redirects("echo hi 1>&2")
+        self.assertEqual(redirects, [("1>&2", None)])
+
+    def test_stderr_to_stdout(self):
+        _, redirects, _ = parse_redirects("echo hi 2>&1")
+        self.assertEqual(redirects, [("2>&1", None)])
+
+    def test_quoted_dup_is_word(self):
+        argv, redirects, _ = parse_redirects('echo ">&2"')
+        self.assertEqual(argv, ["echo", ">&2"])
+        self.assertEqual(redirects, [])
+
+    def test_has_unquoted_detects_dup(self):
+        self.assertTrue(has_unquoted_redirect_or_background("echo x >&2"))
+        self.assertTrue(has_unquoted_redirect_or_background("echo x 2>&1"))
+        self.assertFalse(has_unquoted_redirect_or_background('echo ">&2"'))

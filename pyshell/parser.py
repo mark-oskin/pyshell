@@ -113,17 +113,26 @@ def parse_line(line: str) -> tuple[str, str | list | list[list[str]]]:
 
 
 def _looks_like_path_command(line: str) -> bool:
-    """Return True when argv[0] is a filesystem path to a program."""
+    """Return True when argv[0] is a filesystem path to a program.
+
+    A separator-containing word only counts as a path when it clearly names
+    one — ``~/...``, ``/abs/...``, ``./...``, ``../...``, or an existing
+    directory as the first component — so arithmetic like ``1/0`` stays
+    Python instead of becoming "command not found".
+    """
     argv = tokenize(line)
     if not argv:
         return False
     name = argv[0]
     if name.startswith("~") or os.path.isabs(name):
         return True
-    if os.path.sep in name:
-        return True
-    if os.path.altsep and os.path.altsep in name:
-        return True
+    if os.path.sep in name or (os.path.altsep and os.path.altsep in name):
+        if name.startswith("./") or name.startswith("../"):
+            return True
+        head = name.split(os.path.sep)[0]
+        if os.path.altsep:
+            head = head.split(os.path.altsep)[0]
+        return os.path.isdir(head)
     return False
 
 
@@ -197,40 +206,22 @@ def has_unquoted_redirect_or_background(line: str) -> bool:
         line: Full input line.
 
     Returns:
-        True if an unquoted >, >>, <, <<<, fd form (2>, 2>>, 2>&1), or
-        trailing & is present.
+        True if an unquoted >, >>, <, <<<, fd form (2>, 2>>, 2>&1, >&2),
+        or trailing & is present.
     """
     words = tokenize(line)
     for idx, w in enumerate(words):
         if w.quote:
             continue
         t = str(w)
-        if t in REDIRECT_OPS or FD_REDIRECT_RE.match(t) or FD_DUP_RE.match(t):
+        if (
+            t in REDIRECT_OPS
+            or t == ">&2"
+            or FD_REDIRECT_RE.match(t)
+            or FD_DUP_RE.match(t)
+        ):
             return True
         if t == BACKGROUND and idx == len(words) - 1:
-            return True
-    return False
-
-
-def _pipe_not_inside_quotes(line: str) -> bool:
-    """Return True if there is an unquoted | (so the line can be a pipeline).
-
-    Args:
-        line: Input line.
-
-    Returns:
-        True if at least one | is not inside single or double quotes.
-    """
-    quote: str | None = None
-    for i, c in enumerate(line):
-        if quote:
-            if c == quote:
-                quote = None
-            continue
-        if c in ("'", '"'):
-            quote = c
-            continue
-        if c == "|":
             return True
     return False
 
@@ -381,6 +372,72 @@ def split_sequential(line: str) -> list[str]:
     return [s for s in segments if s]
 
 
+def split_command_list(line: str) -> list[tuple[str, str | None]]:
+    """Split line by top-level ';' and single '&' into (segment, terminator).
+
+    Like split_sequential, but a bare unquoted '&' (not '&&') also ends a
+    segment — with terminator "&" — so ``cmd1 & cmd2`` runs cmd1 in the
+    background. '&&'/'||' are conditional connectors, not list separators,
+    and stay inside their segments. Quotes, escapes, and comments are honored
+    exactly as in split_sequential.
+
+    Args:
+        line: Input line (e.g. "echo a & echo b; pwd").
+
+    Returns:
+        List of (segment, terminator); terminator is ";", "&", or None for
+        the last segment. Empty segments are dropped.
+    """
+    result: list[tuple[str, str | None]] = []
+    current: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(line)
+    while i < n:
+        c = line[i]
+        if quote:
+            if c == "\\" and quote == '"' and i + 1 < n:
+                current.append(line[i : i + 2])
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+            current.append(c)
+            i += 1
+            continue
+        if c in ("'", '"'):
+            quote = c
+            current.append(c)
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            current.append(line[i : i + 2])
+            i += 2
+            continue
+        if is_comment_at(line, i):
+            break  # comment: the rest of the line cannot split
+        if c == ";":
+            result.append(("".join(current).strip(), ";"))
+            current = []
+            i += 1
+            continue
+        if i + 1 < n and line[i : i + 2] == AND_AND:
+            # "&&" is a conditional connector: keep both characters in the
+            # segment (the second & must not look like a bare terminator).
+            current.append(AND_AND)
+            i += 2
+            continue
+        if c == "&":
+            result.append(("".join(current).strip(), "&"))
+            current = []
+            i += 1
+            continue
+        current.append(c)
+        i += 1
+    result.append(("".join(current).strip(), None))
+    return [(s, t) for s, t in result if s]
+
+
 def split_conditional(line: str) -> list[tuple[str, str | None]]:
     """Split line by unquoted, unescaped && and || into segments and connectors.
 
@@ -454,8 +511,8 @@ def parse_redirects(line: str) -> tuple[list[Word], list[tuple[str, Word | None]
         (argv, redirects, background). argv words are
         :class:`~pyshell.tokenizer.Word` carrying quote context for later
         expansion; redirects is a list of (op, target) with op in ">", ">>",
-        "<", "<<<", "2>", "2>>", "2>&1", or other fd forms; target is None
-        for "2>&1" and unknown fd duplicates.
+        "<", "<<<", "2>", "2>>", "2>&1", ">&2", "1>&2", or other fd forms;
+        target is None for the duplicate forms.
     """
     words = tokenize(line)
     argv: list[Word] = []
@@ -471,8 +528,8 @@ def parse_redirects(line: str) -> tuple[list[Word], list[tuple[str, Word | None]
                 background = True
                 i += 1
                 continue
-            if t == "2>&1":
-                redirects.append(("2>&1", None))
+            if t == "2>&1" or t == ">&2":
+                redirects.append((t, None))
                 i += 1
                 continue
             if t in REDIRECT_OPS or FD_REDIRECT_RE.match(t):
@@ -488,16 +545,3 @@ def parse_redirects(line: str) -> tuple[list[Word], list[tuple[str, Word | None]
         argv.append(w)
         i += 1
     return (argv, redirects, background)
-
-
-def _split_command(line: str) -> list[Word]:
-    """Tokenize a command line into words.
-
-    Args:
-        line: Command line string.
-
-    Returns:
-        List of :class:`~pyshell.tokenizer.Word`; quotes are not included in
-        the word text, and operators are split into their own words.
-    """
-    return tokenize(line)

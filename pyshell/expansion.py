@@ -146,9 +146,25 @@ def expand_command_argv(argv: list[str], env: dict[str, Any]) -> list[str]:
         # Unquoted: tilde (word-initial and unescaped), then glob.
         if text.startswith("~") and mask[0] == "n":
             s = os.path.expanduser(s)
-        glob_masked = any(mask[k] == _LITERAL for k, ch in enumerate(text) if ch in "*?")
-        if ("*" in s or "?" in s) and not glob_masked:
-            matches = glob_module.glob(s, recursive="**" in s)
+        # Glob when at least one glob character is unescaped. An escaped
+        # glob character is neutralized as a character class ([*], [?]) so
+        # the rest of the pattern still globs — bash judges each character
+        # on its own, and Python's glob does not honor backslash escapes on
+        # POSIX. When variable expansion changed the word's length the
+        # escape mask no longer maps onto s, so s is globbed as-is (bash
+        # globs expansion results too).
+        has_unescaped_glob = any(mask[k] != _LITERAL for k, ch in enumerate(text) if ch in "*?")
+        if ("*" in s or "?" in s) and (has_unescaped_glob or len(s) != len(text)):
+            if len(s) == len(text):
+                pattern = "".join(
+                    ("[*]" if ch == "*" else "[?]")
+                    if mask[k] == _LITERAL and ch in "*?"
+                    else ch
+                    for k, ch in enumerate(s)
+                )
+            else:
+                pattern = s
+            matches = glob_module.glob(pattern, recursive="**" in pattern)
             if matches:
                 out.extend(sorted(matches))
             else:

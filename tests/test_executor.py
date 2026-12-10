@@ -9,7 +9,7 @@ import tempfile
 import time
 import unittest
 import unittest.mock
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
 from pyshell.executor import Executor, _job_control_available
 from pyshell.builtins import run_builtin_command, run_ls_dir
@@ -80,6 +80,39 @@ class TestRunBuiltinCommand(unittest.TestCase):
                 self.assertEqual(os.path.realpath(os.getcwd()), os.path.realpath(tmpdir))
             finally:
                 os.chdir(start)
+
+    def test_cd_dash_round_trip(self):
+        """cd - returns to the previous directory, prints it, and swaps OLDPWD."""
+        start = os.getcwd()
+        old = os.environ.pop("OLDPWD", None)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                result = run_builtin_command("cd", [tmpdir])
+                self.assertEqual(result, "")
+                self.assertEqual(os.environ["OLDPWD"], start)
+                out = run_builtin_command("cd", ["-"])
+                # bash prints the new directory and swaps OLDPWD
+                self.assertEqual(out, start)
+                self.assertEqual(os.getcwd(), start)
+                self.assertEqual(os.environ["OLDPWD"], os.path.realpath(tmpdir))
+            finally:
+                os.chdir(start)
+                os.environ.pop("OLDPWD", None)
+                if old is not None:
+                    os.environ["OLDPWD"] = old
+
+    def test_cd_dash_oldpwd_unset_returns_2(self):
+        """cd - with OLDPWD unset is a bash-style error with exit code 2."""
+        old = os.environ.pop("OLDPWD", None)
+        try:
+            err = io.StringIO()
+            with redirect_stderr(err):
+                result = run_builtin_command("cd", ["-"])
+            self.assertEqual(result, 2)
+            self.assertIn("OLDPWD not set", err.getvalue())
+        finally:
+            if old is not None:
+                os.environ["OLDPWD"] = old
 
     def test_unknown_is_none(self):
         result = run_builtin_command("nonexistent_builtin_xyz", [])
@@ -293,6 +326,82 @@ class TestRunPipeline(unittest.TestCase):
             )
         self.assertEqual(out.getvalue().strip(), "hi")
 
+    def test_pipeline_printing_builtin_stage(self):
+        """Printing builtins (type, history) run as pipeline stages.
+
+        Regression: builtins that print instead of returning output fell
+        through to external resolution ("command not found: type").
+        """
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        ex._aliases["ll"] = "echo hi"
+        out = io.StringIO()
+        with redirect_stdout(out):
+            ex.run_pipeline(
+                [
+                    ["type", "ll"],
+                    [sys.executable, "-c", "import sys; sys.stdout.write('seen=' + sys.stdin.read())"],
+                ],
+            )
+        self.assertIn("seen=ll is aliased to", out.getvalue())
+
+    def test_pipeline_builtin_exit_stage_does_not_kill_shell(self):
+        """`exit` in a pipeline stage ends the stage with its code."""
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        ex.run_pipeline([["pwd"], ["exit", "3"]])
+        self.assertEqual(ex._last_exit_code, 3)
+
+    def test_pipeline_python_stage_exit_does_not_kill_shell(self):
+        """SystemExit in a Python stage ends the stage, not the shell.
+
+        (sys.exit raises SystemExit directly; the bare-Executor `exit`
+        namespace helper only routes to the exit callback.)
+        """
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        ex.run_pipeline(
+            [["sys.exit(3)"], ["print(1)"]],
+            segment_sources=["sys.exit(3)", "print(1)"],
+        )
+        self.assertEqual(ex._last_exit_code, 3)
+
+    def test_pipeline_per_stage_redirects(self):
+        """segment_redirects wire each stage's own redirect (bash)."""
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        with tempfile.TemporaryDirectory() as td:
+            fa = os.path.join(td, "a")
+            fb = os.path.join(td, "b")
+            ex.run_pipeline(
+                [["pwd"], ["pwd"]],
+                segment_redirects=[[(">", fa)], [(">", fb)]],
+            )
+            with open(fa) as f:
+                self.assertEqual(f.read().strip(), os.getcwd())
+            with open(fb) as f:
+                self.assertEqual(f.read().strip(), os.getcwd())
+
+    def test_pipeline_nonlast_redirect_consumes_pipe(self):
+        """A non-last stage's own redirect consumes its output (bash):
+        the file gets it and the pipe to the next stage carries nothing."""
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        with tempfile.TemporaryDirectory() as td:
+            fa = os.path.join(td, "a")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                ex.run_pipeline(
+                    [
+                        ["pwd"],
+                        [sys.executable, "-c", "import sys; sys.stdout.write('got[' + sys.stdin.read() + ']')"],
+                    ],
+                    segment_redirects=[[(">", fa)], []],
+                )
+            with open(fa) as f:
+                self.assertEqual(f.read().strip(), os.getcwd())
+            self.assertIn("got[]", out.getvalue())
+
 
 class TestBackgroundJobs(unittest.TestCase):
     def test_jobs_initially_empty(self):
@@ -468,6 +577,28 @@ class TestDirectoryStack(unittest.TestCase):
             finally:
                 if os.getcwd() != start:
                     os.chdir(start)
+
+    def test_pushd_popd_set_oldpwd(self):
+        """pushd (both forms) and popd update OLDPWD, like bash."""
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        start = os.getcwd()
+        old = os.environ.pop("OLDPWD", None)
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                ex.run_command(["pushd", d])
+                self.assertEqual(os.environ["OLDPWD"], start)
+                ex.run_command(["pushd"])  # swap with top
+                self.assertEqual(os.environ["OLDPWD"], os.path.realpath(d))
+                ex.run_command(["popd"])
+                self.assertEqual(os.path.realpath(os.getcwd()), os.path.realpath(d))
+                self.assertEqual(os.environ["OLDPWD"], start)
+            finally:
+                if os.getcwd() != start:
+                    os.chdir(start)
+                os.environ.pop("OLDPWD", None)
+                if old is not None:
+                    os.environ["OLDPWD"] = old
 
 
 class TestRedirectOrdering(unittest.TestCase):
@@ -754,3 +885,223 @@ class TestMkdirBuiltin(unittest.TestCase):
         with redirect_stderr(io.StringIO()):
             ex.run_command(["mkdir", "--bogus", "x"])
         self.assertEqual(ex._last_exit_code, 1)
+
+
+class TestStdoutToStderrRedirect(unittest.TestCase):
+    """> &2 / 1>&2 send stdout to stderr, sharing an open stderr file."""
+
+    def setUp(self):
+        self.ex = Executor()
+        self.ex.set_exit_callback(lambda code: None)
+
+    def test_shares_open_stderr_file(self):
+        from pyshell.executor import _apply_redirects
+
+        with tempfile.TemporaryDirectory() as d:
+            err = os.path.join(d, "err.txt")
+            stdout_f, stderr_f, _, _ = _apply_redirects([("2>", err), (">&2", None)])
+            try:
+                self.assertIs(stdout_f, stderr_f)
+            finally:
+                stdout_f.close()
+
+    def test_dup_without_stderr_file(self):
+        """With no 2> file, >&2 dups the real stderr fd — never sys.stderr
+        itself, so the caller can always close what it got."""
+        from pyshell.executor import _apply_redirects
+
+        stdout_f, stderr_f, _, _ = _apply_redirects([(">&2", None)])
+        try:
+            self.assertIsNotNone(stdout_f)
+            self.assertIsNone(stderr_f)
+            self.assertIsNot(stdout_f, sys.stderr)
+        finally:
+            if stdout_f is not None:
+                stdout_f.close()
+
+    def test_dup_before_stderr_file_not_shared(self):
+        """bash ordering: `>&2 2>f` sends stdout to the terminal, stderr to f."""
+        from pyshell.executor import _apply_redirects
+
+        with tempfile.TemporaryDirectory() as d:
+            err = os.path.join(d, "err.txt")
+            stdout_f, stderr_f, _, _ = _apply_redirects([(">&2", None), ("2>", err)])
+            try:
+                self.assertIsNot(stdout_f, stderr_f)
+            finally:
+                for f in (stdout_f, stderr_f):
+                    if f is not None:
+                        f.close()
+
+    def test_end_to_end_shared_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            err = os.path.join(d, "err.txt")
+            self.ex.run_command(
+                ["echo", "hi"], redirects=[("2>", err), (">&2", None)]
+            )
+            self.assertEqual(self.ex._last_exit_code, 0)
+            with open(err, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "hi\n")
+
+    def test_bare_stdout_redirect_creates_file(self):
+        """A redirect with no command still applies (bash: `> f` truncates)."""
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "out.txt")
+            self.ex.run_command([], redirects=[(">", out)])
+            self.assertEqual(self.ex._last_exit_code, 0)
+            self.assertTrue(os.path.exists(out))
+
+    def test_bare_redirect_unwritable_target(self):
+        """A bare redirect whose target cannot open exits 1, not a crash."""
+        with redirect_stderr(io.StringIO()):
+            self.ex.run_command([], redirects=[(">", "/nonexistent_dir_xyz/out.txt")])
+        self.assertEqual(self.ex._last_exit_code, 1)
+
+
+class TestBackgroundOutput(unittest.TestCase):
+    """Background jobs write where the shell's output would (bash prints
+    background output on the terminal, not into a void)."""
+
+    def setUp(self):
+        self.ex = Executor()
+        self.ex.set_exit_callback(lambda code: None)
+
+    def test_background_redirect_file_receives_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "bg.txt")
+            self.ex.run_command(
+                ["echo", "bg"], redirects=[(">", out)], background=True
+            )
+            self.ex._jobs[0]["procs"][0].wait(timeout=5)
+            with open(out, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "bg\n")
+
+    def test_background_inherits_shell_stdout(self):
+        """A fileno-backed sys.stdout is inherited by the background job."""
+        from pyshell.executor import _has_fileno
+
+        rfd, wfd = os.pipe()
+        old = sys.stdout
+        buf = open(wfd, "w", encoding="utf-8")  # owns wfd; buf.close() closes it
+        try:
+            sys.stdout = buf
+            self.assertTrue(_has_fileno(sys.stdout))
+            self.ex.run_command(["echo", "bgpipe"], background=True)
+            self.ex._jobs[0]["procs"][0].wait(timeout=5)
+        finally:
+            sys.stdout = old
+            buf.close()
+        with os.fdopen(rfd, "r", encoding="utf-8") as f:
+            data = f.read()
+        self.assertIn("bgpipe\n", data)
+
+
+class TestEnvRefresh(unittest.TestCase):
+    """os.environ mutations are visible to the namespace on next use."""
+
+    def setUp(self):
+        self.ex = Executor()
+        self.ex.set_exit_callback(lambda code: None)
+
+    def test_env_mutation_visible(self):
+        key = "PSHELL_ENV_TEST"
+        os.environ[key] = "first"
+        try:
+            ns = self.ex._get_namespace()
+            self.assertEqual(ns[key], "first")
+            os.environ[key] = "second"
+            ns = self.ex._get_namespace()
+            self.assertEqual(ns[key], "second")
+        finally:
+            os.environ.pop(key, None)
+
+    def test_env_removal_drops_key(self):
+        key = "PSHELL_ENV_REMOVED"
+        os.environ[key] = "x"
+        try:
+            self.ex._get_namespace()
+            del os.environ[key]
+            ns = self.ex._get_namespace()
+            self.assertNotIn(key, ns)
+        finally:
+            os.environ.pop(key, None)
+
+    def test_python_assignment_not_clobbered(self):
+        key = "PSHELL_ENV_USER"
+        os.environ[key] = "envval"
+        try:
+            self.ex._get_namespace()
+            self.ex.run_python(f"{key} = 'mine'", f"{key} = 'mine'")
+            os.environ[key] = "envval2"
+            ns = self.ex._get_namespace()
+            self.assertEqual(ns[key], "mine")
+        finally:
+            os.environ.pop(key, None)
+
+    def test_env_cannot_shadow_shell_state(self):
+        with unittest.mock.patch.dict(os.environ, {"last_exit_code": "999"}):
+            ns = self.ex._get_namespace()
+            self.assertEqual(ns["last_exit_code"], 0)
+
+    def test_dollar_var_sees_mutation(self):
+        key = "PSHELL_ENV_DOLLAR"
+        os.environ[key] = "old"
+        try:
+            self.ex._get_namespace()
+            os.environ[key] = "new"
+            with redirect_stdout(io.StringIO()) as buf:
+                self.ex.run_command(["echo", f"${key}"])
+            self.assertEqual(buf.getvalue().strip(), "new")
+        finally:
+            os.environ.pop(key, None)
+
+
+class TestWaitpidStatusSync(unittest.TestCase):
+    """Raw waitpid statuses are synced into Popen so poll() stays truthful.
+
+    After os.waitpid reaps a Popen-managed child, CPython's poll()/wait()
+    would hit ECHILD and report 0; _process_stopped and the fg wait loops
+    now write the consumed status into proc.returncode.
+    """
+
+    def test_process_stopped_syncs_exit_status(self):
+        if os.name == "nt":
+            self.skipTest("waitpid semantics are Unix-only")
+        from pyshell.executor import _process_stopped
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time, sys; time.sleep(0.15); sys.exit(3)"]
+        )
+        # Let the child exit without polling (poll would reap it first).
+        time.sleep(0.6)
+        self.assertFalse(_process_stopped(proc))
+        self.assertEqual(proc.poll(), 3)
+
+    def test_process_stopped_detects_stop(self):
+        if os.name == "nt" or not hasattr(os, "WIFSTOPPED"):
+            self.skipTest("Unix-only stop detection")
+        from pyshell.executor import _process_stopped
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(5)"]
+        )
+        try:
+            # SIGSTOP, not SIGTSTP: a stop event looks identical to waitpid
+            # either way, but SIGTSTP can be SIG_IGN in non-terminal
+            # environments (job-control signals are ignored in some sandboxes
+            # and harnesses), which would make the child never stop.
+            os.kill(proc.pid, signal.SIGSTOP)
+            stopped = False
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                if _process_stopped(proc):
+                    stopped = True
+                    break
+                time.sleep(0.02)
+            self.assertTrue(stopped)
+        finally:
+            try:
+                os.kill(proc.pid, signal.SIGCONT)
+            except (ProcessLookupError, OSError):
+                pass
+            proc.wait(timeout=10)

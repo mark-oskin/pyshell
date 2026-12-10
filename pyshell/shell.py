@@ -15,12 +15,12 @@ from pyshell.line_reader import LineEditor, word_at_cursor
 from pyshell.parser import (
     parse_redirects,
     split_conditional,
-    split_sequential,
+    split_command_list,
     python_block_continuation_needed,
     is_complete_python,
     _split_pipeline,
 )
-from pyshell.tokenizer import has_top_level_shell_op, is_operator
+from pyshell.tokenizer import BACKGROUND, has_top_level_shell_op, is_operator
 from pyshell.executor import Executor, BUILTIN_NAMES
 from pyshell.command_resolve import lookup_command
 
@@ -64,13 +64,23 @@ def _first_word(line: str) -> str | None:
 
 
 def _path_like(word: str) -> bool:
-    """True when a command word looks like a filesystem path to a program."""
-    return (
-        word.startswith("~")
-        or os.path.isabs(word)
-        or os.path.sep in word
-        or bool(os.path.altsep and os.path.altsep in word)
-    )
+    """True when a command word looks like a filesystem path to a program.
+
+    A separator-containing word only counts as a path when it clearly names
+    one — ``~/...``, ``/abs/...``, ``./...``, ``../...``, or an existing
+    directory as the first component — so arithmetic like ``1/0`` stays
+    Python instead of becoming "command not found".
+    """
+    if word.startswith("~") or os.path.isabs(word):
+        return True
+    if os.path.sep in word or bool(os.path.altsep and os.path.altsep in word):
+        if word.startswith("./") or word.startswith("../"):
+            return True
+        head = word.split(os.path.sep)[0]
+        if os.path.altsep:
+            head = head.split(os.path.altsep)[0]
+        return os.path.isdir(head)
+    return False
 
 
 def _newline_continuation(head: str) -> bool:
@@ -320,8 +330,12 @@ def run_script(path: str, script_args: list[str] | None = None) -> int:
                 exit_code = e.code if isinstance(e.code, int) else 0
                 break
             except Exception as e:
+                # bash (without set -e): a failing command does not stop the
+                # script and does not pin the final status — record the error
+                # as the command's exit code and keep going; the script's
+                # status is whatever the last command left behind.
                 print(f"Error: {e}", file=sys.stderr)
-                exit_code = 1
+                shell.executor._set_exit_code(1)
     finally:
         sys.argv = old_argv
     if exit_code is None:
@@ -381,6 +395,8 @@ class Shell:
                     break
                 except Exception as e:
                     print(f"Error: {e}", file=sys.stderr)
+                    # Keep $? truthful: a line that raised is a failed command.
+                    self.executor._set_exit_code(1)
         finally:
             self._save_history()
         return exit_code
@@ -516,7 +532,14 @@ class Shell:
             dir_part = os.path.dirname(raw_word)
             file_part = os.path.basename(raw_word)
             try:
-                search_dir = os.path.normpath(os.path.join(os.getcwd(), dir_part)) if dir_part else os.getcwd()
+                # ~/... completes against the home directory (expanduser);
+                # joining "~" onto cwd would search a literal "~" dir.
+                if dir_part:
+                    search_dir = os.path.normpath(
+                        os.path.join(os.getcwd(), os.path.expanduser(dir_part))
+                    )
+                else:
+                    search_dir = os.getcwd()
                 for name in os.listdir(search_dir):
                     if not name.lower().startswith((file_part or prefix_lower).lower()):
                         continue
@@ -871,7 +894,13 @@ class Shell:
         reader = threading.Thread(target=drain, daemon=True)
         reader.start()
         try:
-            self._eval(line.strip())
+            result = self._eval(line.strip())
+            # Builtins that *return* their output (pwd, dirs) instead of
+            # printing it must still land in the capture — bash's $(pwd).
+            # Commands that already printed return "" or None, so this never
+            # doubles output.
+            if result is not None and result != "":
+                print(result)
         finally:
             write_pipe.close()
             sys.stdout = old_stdout
@@ -970,12 +999,19 @@ class Shell:
         return "".join(result)
 
     def _capture_substitution(self, sub: str) -> str:
-        """Run one command substitution with a recursion guard; return its stdout."""
+        """Run one command substitution with a recursion guard; return its stdout.
+
+        The substituted command's exit code is recorded on the executor
+        (bash-like): a standalone ``$(false)`` leaves $?=1, while
+        ``echo $(false)`` ends with the outer command's code because the
+        outer command runs afterwards and overwrites it.
+        """
         self._subst_depth += 1
         try:
-            out, _ = self._run_and_capture(sub)
+            out, code = self._run_and_capture(sub)
         finally:
             self._subst_depth -= 1
+        self.executor._set_exit_code(code)
         return out
 
     def _expand_aliases(self, line: str, depth: int = 0) -> str:
@@ -1067,20 +1103,27 @@ class Shell:
         first = _first_word(line)
         return first is None or not self._first_word_is_command(first)
 
-    def _run_shell_line(self, line: str, expand_subst: bool = True):
-        """Run a shell line: substitutions, then conditional chain, pipeline, or command.
+    def _run_shell_line(self, line: str, expand_subst: bool = True, background: bool = False):
+        """Run a shell line: substitutions, then command list, conditional
+        chain, pipeline, or command.
 
         Args:
             line: The raw (alias-expanded) line.
             expand_subst: When False, command substitution is skipped (segments
                 of an already-substituted line).
+            background: When True, this line is a `&`-terminated list segment;
+                OR'd with a trailing & parsed from the line itself.
         """
         if expand_subst:
             line = self._expand_command_substitution(line)
-        words, redirects, background = parse_redirects(line)
-        if any(is_operator(w, ";") for w in words):
-            # Command list (`cmd1; cmd2`) is the outermost construct.
-            return self._eval_sequential(line)
+        words, redirects, bg = parse_redirects(line)
+        background = background or bg
+        if any(is_operator(w, ";") for w in words) or any(
+            is_operator(w, BACKGROUND) for w in words
+        ):
+            # Command list (`cmd1; cmd2`, `cmd1 & cmd2`) is the outermost
+            # construct; each segment is evaluated on its own.
+            return self._eval_command_list(line)
         operators = {
             str(w)
             for w in words
@@ -1089,17 +1132,25 @@ class Shell:
         if "||" in operators or "&&" in operators:
             return self._eval_conditional(split_conditional(line))
         if "|" in operators:
-            segments = _split_pipeline(line)
+            # Aliases expand per segment: `alias ll=...; ll | head` must see
+            # the same expansions as a bare line. Redirects are parsed per
+            # segment so each stage gets its own wiring (bash semantics).
+            segments = [self._expand_aliases(seg) for seg in _split_pipeline(line)]
             if len(segments) >= 2:
-                payload = [parse_redirects(seg)[0] for seg in segments]
+                parsed = [parse_redirects(seg) for seg in segments]
                 return self.executor.run_pipeline(
-                    payload,
+                    [p[0] for p in parsed],
                     redirects=redirects,
                     background=background,
                     segment_sources=segments,
+                    segment_redirects=[p[1] for p in parsed],
                 )
         if not words:
-            return None
+            if not redirects:
+                return None
+            # A bare redirect with no command still applies (bash: `> f`
+            # creates or truncates f; `< f` fails when f is unreadable).
+            return self.executor.run_command([], redirects=redirects, background=background)
         return self.executor.run_command(words, redirects=redirects, background=background)
 
     def _eval_conditional(self, chain: list[tuple[str, str | None]]):
@@ -1130,27 +1181,35 @@ class Shell:
             ok = self.executor._last_exit_code == 0
         return result
 
-    def _eval_sequential(self, line: str):
-        """Run `;`-separated segments in order; return the last one's result.
+    def _eval_command_list(self, line: str):
+        """Run `;`- and `&`-separated segments in order; return last result.
 
         Each segment is dispatched on its own (Python, conditional, pipeline,
-        or command) with its own redirects and background flag; the exit code
-        is that of the last segment, as in bash.
+        or command) with its own redirects and background flag; a segment
+        terminated by `&` runs in the background, as in bash. The exit code
+        is that of the last segment. Known limitation: a `&&`/`||` chain
+        terminated by `&` (``a && b &``) runs in the foreground — the
+        background flag is not propagated into conditional segments.
         """
         result = None
-        for seg in split_sequential(line):
-            result = self._eval_one(seg)
+        for seg, terminator in split_command_list(line):
+            result = self._eval_one(seg, background=(terminator == "&"))
         return result
 
-    def _eval_one(self, cmd_line: str):
+    def _eval_one(self, cmd_line: str, background: bool = False):
         """Parse and run one command or pipeline segment (no conditional splitting).
 
         Substitutions were already expanded on the full line, so they are not
-        re-expanded here.
+        re-expanded here. Aliases are expanded per segment: `alias ll=...; ll`
+        and `a; b` lists must see the same expansions as a bare line
+        (expansion is idempotent, so re-expanding an already-expanded segment
+        is harmless). A `background` flag from a `&`-terminated list segment
+        applies to shell lines (Python segments always run in the foreground).
         """
+        cmd_line = self._expand_aliases(cmd_line)
         if self._wants_python(cmd_line):
             return self.executor.run_python(cmd_line, cmd_line)
-        return self._run_shell_line(cmd_line, expand_subst=False)
+        return self._run_shell_line(cmd_line, expand_subst=False, background=background)
 
     def get_history(self) -> list[str]:
         """Return a copy of the current history list (for history builtin)."""

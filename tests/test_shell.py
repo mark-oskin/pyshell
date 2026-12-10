@@ -5,10 +5,10 @@ import os
 import tempfile
 import unittest
 import unittest.mock
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
 from pyshell.line_reader import IterableKeySource
-from pyshell.shell import Shell, run_script, main
+from pyshell.shell import Shell, run_script, main, _path_like
 
 
 class TestHistory(unittest.TestCase):
@@ -233,6 +233,18 @@ class TestTabCompletion(unittest.TestCase):
         shell.executor.set_exit_callback(lambda code: None)
         completions = shell._get_completions("RE", 2)
         self.assertIn("README.md", completions)
+
+    def test_get_completions_tilde_dir(self):
+        """~/... completes against the home directory, not a literal cwd/~."""
+        if os.name == "nt":
+            self.skipTest("HOME-based tilde expansion is POSIX-only")
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        with tempfile.TemporaryDirectory() as td:
+            open(os.path.join(td, "tilde_marker.txt"), "w").close()
+            with unittest.mock.patch.dict(os.environ, {"HOME": td}):
+                completions = shell._get_completions("cat ~/tilde_", 10)
+        self.assertIn("~/tilde_marker.txt", completions)
 
 
 class TestPipelinePython(unittest.TestCase):
@@ -1307,13 +1319,79 @@ class TestSubstitutionSafety(unittest.TestCase):
 
 
 class TestCdMissingDir(unittest.TestCase):
-    """cd to a missing relative dir raises FileNotFoundError, not TypeError."""
+    """cd to a missing dir is a shell error: bash-style message, $?=1, no raise."""
 
     def test_cd_missing_relative_dir(self):
         shell = Shell()
         shell.executor.set_exit_callback(lambda code: None)
-        with self.assertRaises(FileNotFoundError):
-            shell._eval("cd no_such_dir_xyz_123")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            result = shell._eval("cd no_such_dir_xyz_123")
+        self.assertIsNone(result)
+        self.assertEqual(shell.executor._last_exit_code, 1)
+        self.assertIn("pyshell: cd:", err.getvalue())
+        self.assertIn("No such file or directory", err.getvalue())
+
+
+class TestCdDash(unittest.TestCase):
+    """cd - goes to OLDPWD (bash semantics); every successful cd sets OLDPWD."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+        self._cwd = os.getcwd()
+        self._oldpwd = os.environ.pop("OLDPWD", None)
+
+    def tearDown(self):
+        if os.getcwd() != self._cwd:
+            os.chdir(self._cwd)
+        os.environ.pop("OLDPWD", None)
+        if self._oldpwd is not None:
+            os.environ["OLDPWD"] = self._oldpwd
+
+    def test_cd_sets_oldpwd_and_dash_returns(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = self.shell._eval(f"cd {tmpdir}")
+            self.assertIsNone(out)  # cd is silent on success
+            self.assertEqual(os.environ["OLDPWD"], self._cwd)
+            out = self.shell._eval("cd -")
+            # bash prints the new directory
+            self.assertEqual(out, self._cwd)
+            self.assertEqual(os.getcwd(), self._cwd)
+            self.assertEqual(os.environ["OLDPWD"], os.path.realpath(tmpdir))
+
+    def test_cd_dash_oldpwd_unset(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            result = self.shell._eval("cd -")
+        self.assertIsNone(result)
+        self.assertEqual(self.shell.executor._last_exit_code, 2)
+        self.assertIn("OLDPWD not set", err.getvalue())
+
+    def test_cd_dash_in_command_list(self):
+        """cd - works as a ; segment (cwd change persists between segments)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = self.shell._eval(f"cd {tmpdir}; pwd")
+            self.assertEqual(out, os.getcwd())
+            out = self.shell._eval("cd -; pwd")
+            self.assertEqual(out, self._cwd)
+
+    def test_python_cd_tracks_oldpwd_and_dash(self):
+        ns = self.shell.executor._get_namespace()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ns["cd"](tmpdir)
+            self.assertEqual(os.environ["OLDPWD"], self._cwd)
+            ns["cd"]("-")
+            self.assertEqual(os.getcwd(), self._cwd)
+
+    def test_python_cd_dash_unset(self):
+        ns = self.shell.executor._get_namespace()
+        err = io.StringIO()
+        with redirect_stderr(err):
+            ns["cd"]("-")
+        self.assertEqual(self.shell.executor._last_exit_code, 2)
+        self.assertIn("OLDPWD not set", err.getvalue())
+        self.assertEqual(os.getcwd(), self._cwd)
 
 
 class TestCLIEmptyMinusC(unittest.TestCase):
@@ -1329,3 +1407,95 @@ class TestCLIEmptyMinusC(unittest.TestCase):
                     code = main()
         self.assertEqual(code, 0)
         self.assertEqual(out.getvalue(), "")
+
+
+class TestPipelineStageFixes(unittest.TestCase):
+    """Regression tests: pipeline stage dispatch, capture, aliases."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+
+    def test_capture_catches_returning_builtin_output(self):
+        """$(pwd)-style capture: builtins that *return* output land in it.
+
+        Regression: _run_and_capture dropped the _eval result, so $(pwd)
+        substituted an empty string.
+        """
+        out, code = self.shell._run_and_capture("pwd")
+        self.assertEqual(out, os.getcwd() + "\n")
+        self.assertEqual(code, 0)
+
+    def test_alias_expands_in_command_list(self):
+        """Aliases expand inside `;`-separated segments.
+
+        Regression: _eval_one did not expand aliases, so
+        `alias ll=...; ll` failed with "command not found: ll".
+        """
+        out, code = self.shell._run_and_capture("alias ll=echo hi; ll")
+        self.assertEqual(out.strip(), "hi")
+        self.assertEqual(code, 0)
+
+    def test_alias_expands_in_pipeline_segments(self):
+        """A pipeline built from a `;` segment expands aliases too."""
+        out, code = self.shell._run_and_capture("alias ll=echo hi; ll | pwd")
+        self.assertEqual(out.strip(), os.getcwd())
+        self.assertEqual(code, 0)
+
+    def test_exit_in_pipeline_stage_keeps_shell_alive(self):
+        """`exit` in a pipeline stage ends the stage, not the shell.
+
+        Regression: SystemExit propagated out of run_pipeline and killed
+        the whole shell.
+        """
+        _out, code = self.shell._run_and_capture("pwd | exit")
+        self.assertEqual(code, 0)
+        out, code2 = self.shell._run_and_capture("echo alive")
+        self.assertEqual(out.strip(), "alive")
+        self.assertEqual(code2, 0)
+
+    def test_per_stage_redirects_end_to_end(self):
+        """Each pipeline stage applies its own redirects (bash)."""
+        with tempfile.TemporaryDirectory() as td:
+            fa = os.path.join(td, "a")
+            fb = os.path.join(td, "b")
+            self.shell._eval(f"echo one > {fa} | echo two > {fb}")
+            with open(fa) as f:
+                self.assertEqual(f.read().strip(), "one")
+            with open(fb) as f:
+                self.assertEqual(f.read().strip(), "two")
+
+
+class TestPathLikeRouting(unittest.TestCase):
+    """Arithmetic is Python; only real path-shaped words are commands."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+
+    def test_path_like_forms(self):
+        self.assertTrue(_path_like("./tool"))
+        self.assertTrue(_path_like("../tool"))
+        self.assertTrue(_path_like("/bin/ls"))
+        self.assertTrue(_path_like("~/tool"))
+        self.assertFalse(_path_like("ls"))
+        self.assertFalse(_path_like("1/0"))
+
+    def test_path_like_needs_existing_dir_head(self):
+        """A bare `dir/tool` is a path only when dir exists; otherwise the
+        separators are Python binops (1/0 must not become "command not found")."""
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "bin"))
+            old = os.getcwd()
+            os.chdir(td)
+            try:
+                self.assertTrue(_path_like("bin/tool"))
+                self.assertFalse(_path_like("nodir/tool"))
+            finally:
+                os.chdir(old)
+
+    def test_arithmetic_is_python(self):
+        self.assertTrue(self.shell._wants_python("1/0"))
+
+    def test_path_command_is_shell(self):
+        self.assertFalse(self.shell._wants_python("./nonexistent_tool_xyz"))

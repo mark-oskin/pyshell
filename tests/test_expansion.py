@@ -138,3 +138,63 @@ class TestQuoteAwareExpansion(unittest.TestCase):
         self.assertEqual(expand_redirect_path(Word("$VAR", "'"), env), "$VAR")
         self.assertEqual(expand_redirect_path(Word("$VAR", '"'), env), "value")
         self.assertEqual(expand_redirect_path(Word("$VAR"), env), "value")
+
+
+class TestEscapedGlob(unittest.TestCase):
+    """Backslash-escaped * and ? stay literal; unescaped ones still glob."""
+
+    def setUp(self):
+        from pyshell.tokenizer import tokenize
+
+        self._tokenize = tokenize
+        self._td = tempfile.TemporaryDirectory()
+        self._old_cwd = os.getcwd()
+        os.chdir(self._td.name)
+
+    def tearDown(self):
+        os.chdir(self._old_cwd)
+        self._td.cleanup()
+
+    def _expand(self, line, env=None):
+        return expand_command_argv(self._tokenize(line), env or {})
+
+    def test_escaped_star_is_literal(self):
+        # A file literally named "*" exists to prove the escape works:
+        # an unescaped * would glob to it.
+        open(os.path.join(self._td.name, "*"), "w").close()
+        self.assertEqual(self._expand("echo \\*"), ["echo", "*"])
+
+    def test_unescaped_star_globs_escaped_lookalike(self):
+        open(os.path.join(self._td.name, "*"), "w").close()
+        open(os.path.join(self._td.name, "x"), "w").close()
+        self.assertEqual(self._expand("echo *"), ["echo", "*", "x"])
+
+    def test_escaped_star_in_word(self):
+        open(os.path.join(self._td.name, "a*"), "w").close()
+        open(os.path.join(self._td.name, "ax"), "w").close()
+        # a\* matches only the literal name "a*"; "ax" must not appear.
+        out = self._expand("echo a\\*")
+        self.assertEqual(out, ["echo", "a*"])
+
+    def test_mixed_escaped_and_unescaped(self):
+        open(os.path.join(self._td.name, "p*q1"), "w").close()
+        open(os.path.join(self._td.name, "pq1"), "w").close()
+        # p\*q? : the \* is literal, the ? globs — matches "p*q1" only.
+        self.assertEqual(self._expand("echo p\\*q?"), ["echo", "p*q1"])
+
+    def test_escaped_question_is_literal(self):
+        open(os.path.join(self._td.name, "q?1"), "w").close()
+        open(os.path.join(self._td.name, "qX1"), "w").close()
+        # q\?1 stays literal (class [?] matches "?"), so "q?1" is the match;
+        # qX1 must NOT be included.
+        self.assertEqual(self._expand("echo q\\?1"), ["echo", "q?1"])
+
+    def test_no_match_keeps_escaped_word(self):
+        self.assertEqual(self._expand("echo zzz\\*"), ["echo", "zzz*"])
+
+    def test_var_expansion_length_change_globs_as_is(self):
+        # When $VAR changes the word length, the escape mask no longer maps
+        # onto the expanded word; bash globs expansion results too.
+        open(os.path.join(self._td.name, "ab"), "w").close()
+        out = self._expand("echo $X*", {"X": "a"})
+        self.assertEqual(out, ["echo", "ab"])

@@ -22,9 +22,11 @@ Numbered for reference. Priorities are suggestions.
 ## Shell conveniences
 
 4. **`read` builtin** – Read a line from stdin into a variable (for scripts).
-5. **`export` builtin** – Export a variable into the environment for child processes from shell syntax.
+5. **`export` builtin** – Export a variable into the environment for child processes from shell syntax. *(Environment mutations made from Python (`os.environ[...]`) are already visible to `$VAR` expansion and child processes; `export` would add the shell-syntax side.)*
 6. **`exec` builtin** – Replace shell with command.
-7. ~~**Sequential commands (`;`)** – `cmd1; cmd2`.~~ *(Done: `;` is a tokenizer operator; `_eval_sequential` runs segments in order, each with its own redirects/background; the exit code is the last segment's.)*
+7. ~~**Sequential commands (`;`)** – `cmd1; cmd2`.~~ *(Done: `;` is a tokenizer operator; `_eval_command_list` runs segments in order, each with its own redirects/background; the exit code is the last segment's. A bare `&` also separates lists — `cmd1 & cmd2` backgrounds the first segment.)*
+
+17. **`;`-list output semantics** – Only the last segment's result is printed; intermediate builtin results are dropped (`pwd; echo B` shows just `B`, while bash shows the directory then `B`). A list that parses as valid Python (`pwd; pwd`) runs through `exec` and prints nothing at all. *(Design decision needed: print every segment like bash, or keep the Python-REPL semantics — currently the latter, per the "prefer Python where the line is valid Python" principle.)*
 
 ---
 
@@ -66,4 +68,5 @@ Numbered for reference. Priorities are suggestions.
 | 4  | `read` builtin | Medium |
 | 5  | `export` builtin | Medium |
 | 11 | Pipeline subshell semantics | Medium (design) |
+| 17 | `;`-list output semantics | Lower (design) |
 | 3, 6–10, 12–16 | Remainder | Lower |

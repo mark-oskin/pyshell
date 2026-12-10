@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 BUILTIN_HELP: dict[str, str] = {
     "alias": "List or define command aliases. alias, alias name=value, alias name",
     "bg": "Resume a stopped job in the background. bg [%jobid]",
-    "cd": "Change current directory. No args = home.",
+    "cd": "Change current directory. No args = home; '-' = previous (OLDPWD).",
     "dirs": "Print the directory stack (cwd and pushd stack).",
     "env": "Print environment variables.",
     "exit": "Exit the shell with an optional code.",
@@ -454,11 +454,23 @@ def make_builtins(
     _aliases = aliases if aliases is not None else {}
 
     def cd(path: str = "") -> None:
-        """Change current directory. No args = go to home."""
+        """Change current directory. No args = go to home. '-' = previous (OLDPWD)."""
+        prev = os.getcwd()
+        if path == "-":
+            old = os.environ.get("OLDPWD")
+            if not old:
+                print("pyshell: cd: OLDPWD not set", file=sys.stderr)
+                if set_exit_code:
+                    set_exit_code(2)
+                return
+            os.chdir(old)
+            os.environ["OLDPWD"] = prev
+            return
         if path:
             os.chdir(path)
         else:
             os.chdir(os.path.expanduser("~"))
+        os.environ["OLDPWD"] = prev
 
     def pwd() -> str:
         """Return current working directory."""
@@ -594,6 +606,16 @@ def run_builtin_command(name: str, args: list[str]) -> str | int | None:
     """
     if name == "cd":
         path = " ".join(args).strip() if args else ""
+        prev = os.getcwd()
+        if path == "-":
+            # bash: cd - goes to OLDPWD and prints the new directory.
+            old = os.environ.get("OLDPWD")
+            if not old:
+                print("pyshell: cd: OLDPWD not set", file=sys.stderr)
+                return 2  # match bash
+            os.chdir(old)
+            os.environ["OLDPWD"] = prev
+            return os.getcwd()
         if path:
             path = os.path.expanduser(path)
             try:
@@ -613,6 +635,7 @@ def run_builtin_command(name: str, args: list[str]) -> str | int | None:
                     raise
         else:
             os.chdir(os.path.expanduser("~"))
+        os.environ["OLDPWD"] = prev
         return ""
 
     if name == "pwd":
