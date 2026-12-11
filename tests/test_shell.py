@@ -2050,3 +2050,85 @@ class TestStartupConfigReportsErrors(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             self._run_rc("exit 7\n", wire_exit=True)
         self.assertEqual(cm.exception.code, 7)
+
+
+class TestShellAssignmentDispatch(unittest.TestCase):
+    """Regression (shell-side assignment): `x=$(echo hello)` dispatched the
+    expanded word `x=hello` as a command (command not found), and `FOO=bar
+    cmd` did the same. Lines that cannot parse as Python now route leading
+    NAME=value words to the executor's assignment handling: a bare assignment
+    stores a shell variable in the namespace (the substitution RHS is quoted
+    as one field, so multi-word output binds whole), and a prefix joins only
+    the command's environment. Lines that parse as Python stay Python
+    (Python-first): `X=abc` is still a Python assignment."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+        self.shell.executor.set_history_callback(self.shell.get_history)
+
+    def test_substitution_assignment(self):
+        out, code = self.shell._run_and_capture("zzq_s=$(echo hello_zz)")
+        self.assertEqual((out, code), ("", 0))
+        self.shell._eval("zzq_t=$(echo val_zz)")
+        self.assertEqual(self.shell.executor._get_namespace().get("zzq_t"), "val_zz")
+
+    def test_substituted_value_visible_to_later_segment(self):
+        out, code = self.shell._run_and_capture("zzq_l=$(echo hi); echo $zzq_l")
+        self.assertEqual(out.strip(), "hi")
+        self.assertEqual(code, 0)
+
+    def test_multiword_substitution_is_one_value(self):
+        out, code = self.shell._run_and_capture(
+            "zzq_m=$(echo hello world_zz); echo [$zzq_m]"
+        )
+        self.assertEqual(out.strip(), "[hello world_zz]")
+
+    def test_prefix_reaches_child_env(self):
+        if os.name == "nt":
+            self.skipTest("sh is not available on Windows")
+        out, code = self.shell._run_and_capture("zzq_p=bar_zz sh -c 'echo $zzq_p'")
+        self.assertEqual(out.strip(), "bar_zz")
+        self.assertEqual(code, 0)
+
+    def test_prefix_does_not_persist(self):
+        os.environ.pop("zzq_np", None)
+        self.shell._run_shell_line("zzq_np=1 true")
+        self.assertNotIn("zzq_np", os.environ)
+        self.assertNotIn("zzq_np", self.shell.executor._get_namespace())
+
+    def test_pipeline_stage_prefix(self):
+        if os.name == "nt":
+            self.skipTest("sh is not available on Windows")
+        out, code = self.shell._run_and_capture(
+            "zzq_H=pipe_zz sh -c 'echo $zzq_H' | cat"
+        )
+        self.assertEqual(out.strip(), "pipe_zz")
+        self.assertEqual(code, 0)
+
+    def test_all_assignment_stage_is_noop(self):
+        # bash runs every stage in a subshell: `X= | cat` prints nothing and
+        # the variable dies with the stage.
+        out, code = self.shell._run_and_capture("zzq_N= | cat")
+        self.assertEqual(out.strip(), "")
+        self.assertEqual(code, 0)
+
+    def test_plain_name_stays_python(self):
+        # Python-first: a valid Python assignment is never taken by the shell.
+        self.assertTrue(self.shell._wants_python("zzq_v=zzq_w"))
+        self.assertFalse(self.shell._wants_python("zzq_v=$(echo x)"))
+        with self.assertRaises(NameError):
+            self.shell._eval("zzq_ne=zzq_missing_zzq")
+
+    def test_protected_name_reported(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out, code = self.shell._run_and_capture("sys=/tmp_zz")
+        self.assertEqual(code, 1)
+        self.assertIn("shell-managed", err.getvalue())
+
+    def test_single_quoted_rhs_stays_literal(self):
+        out, code = self.shell._run_and_capture(
+            "zzq_q='lit $zzq_nothing_zz'; echo [$zzq_q]"
+        )
+        self.assertEqual(out.strip(), "[lit $zzq_nothing_zz]")

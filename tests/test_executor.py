@@ -1890,3 +1890,96 @@ class TestJobStatusVocabulary(unittest.TestCase):
         finally:
             proc.kill()
             proc.wait(timeout=5)
+
+
+class TestShellAssignment(unittest.TestCase):
+    """Shell-side assignment (bash convenience on shell-routed lines): leading
+    ``NAME=value`` words are assignments, never command names. A bare
+    assignment stores a shell variable in the shared namespace (visible to
+    $VAR expansion and Python, not the environment — like bash, children see
+    it only via export, which does not exist yet); assignments before a
+    command join only that command's environment and do not persist. Values
+    are var/tilde-expanded, never globbed (bash rule)."""
+
+    def setUp(self):
+        self.ex = Executor()
+        self.ex.set_exit_callback(lambda code: None)
+
+    def test_bare_assignment_stores_in_namespace(self):
+        self.ex.run_command(["zzq_a=hello_zz"])
+        self.assertEqual(self.ex._get_namespace().get("zzq_a"), "hello_zz")
+        self.assertEqual(self.ex._last_exit_code, 0)
+
+    def test_bare_assignment_empty_value(self):
+        self.ex.run_command(["zzq_e="])
+        self.assertEqual(self.ex._get_namespace().get("zzq_e"), "")
+        self.assertEqual(self.ex._last_exit_code, 0)
+
+    def test_bare_assignment_expands_vars(self):
+        self.ex._get_namespace()["zzq_src"] = "from_zz"
+        self.ex.run_command(["zzq_dst=$zzq_src"])
+        self.assertEqual(self.ex._get_namespace().get("zzq_dst"), "from_zz")
+
+    def test_bare_assignment_value_is_not_globbed(self):
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "zzq_x1.py"), "w").close()
+            start = os.getcwd()
+            try:
+                os.chdir(d)
+                self.ex.run_command(["zzq_g=zzq_*.py"])
+                self.assertEqual(self.ex._get_namespace().get("zzq_g"), "zzq_*.py")
+            finally:
+                os.chdir(start)
+
+    def test_bare_assignment_applies_redirect(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "out_zz.txt")
+            self.ex.run_command(["zzq_r=1"], redirects=[(">", p)])
+            self.assertEqual(self.ex._last_exit_code, 0)
+            self.assertTrue(os.path.exists(p))
+
+    def test_prefix_does_not_persist(self):
+        os.environ.pop("zzq_pre", None)
+        self.ex.run_command(["zzq_pre=1_zz", "true"])
+        self.assertEqual(self.ex._last_exit_code, 0)
+        self.assertNotIn("zzq_pre", os.environ)
+        self.assertNotIn("zzq_pre", self.ex._get_namespace())
+
+    def test_prefix_restores_previous_value(self):
+        os.environ["zzq_saved_zz"] = "orig_zz"
+        try:
+            self.ex.run_command(["zzq_saved_zz=new_zz", "true"])
+            self.assertEqual(os.environ.get("zzq_saved_zz"), "orig_zz")
+        finally:
+            os.environ.pop("zzq_saved_zz", None)
+
+    def test_prefix_missing_command_is_127(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.ex.run_command(["zzq_P=1", "nosuchcmd_zzq"])
+        self.assertEqual(self.ex._last_exit_code, 127)
+        self.assertIn("nosuchcmd_zzq", err.getvalue())
+
+    def test_protected_name_refused(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.ex.run_command(["sys=/tmp_zz"])
+        self.assertEqual(self.ex._last_exit_code, 1)
+        self.assertIn("shell-managed", err.getvalue())
+        self.assertIs(self.ex._get_namespace().get("sys"), sys)
+
+    def test_assignment_after_command_is_plain_arg(self):
+        # Only leading words are assignments: `true X=1` passes X=1 as an arg.
+        self.ex.run_command(["true", "zzq_late=1"])
+        self.assertEqual(self.ex._last_exit_code, 0)
+        self.assertNotIn("zzq_late", self.ex._get_namespace())
+
+    def test_split_helper(self):
+        from pyshell.executor import _split_assignments
+        env = {"zzq_k": "v_zz"}
+        assigns, rest = _split_assignments(["zzq_x=1", "zzq_y=$zzq_k", "cmd"], env)
+        self.assertEqual(assigns, [("zzq_x", "1"), ("zzq_y", "v_zz")])
+        self.assertEqual(rest, ["cmd"])
+        assigns, rest = _split_assignments(["cmd", "zzq_x=1"], env)
+        self.assertEqual(assigns, [])
+        self.assertEqual(rest, ["cmd", "zzq_x=1"])

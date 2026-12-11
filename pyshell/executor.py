@@ -30,7 +30,11 @@ from pyshell.builtins import (
     run_mkdir,
     update_pwd_env,
 )
-from pyshell.expansion import expand_command_argv, expand_redirect_path
+from pyshell.expansion import (
+    expand_assignment_value,
+    expand_command_argv,
+    expand_redirect_path,
+)
 from pyshell.parser import parse_line
 from pyshell.command_resolve import lookup_command, resolve_command_argv
 from pyshell.subprocess_env import subprocess_env
@@ -75,6 +79,33 @@ def _exit_from_returncode(code: int | None) -> int:
     if code < 0:
         return 128 - code
     return code
+
+
+# A leading word matching this is a shell-side assignment (NAME=value), never
+# a command name. Only reached on lines that cannot parse as Python — a bare
+# ``X=abc`` is valid Python and stays Python (DESIGN.md §1.1, Python-first).
+_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _split_assignments(argv: list, env: dict) -> tuple[list[tuple[str, str]], list]:
+    """Split leading ``NAME=value`` assignment words from a command's argv.
+
+    Returns ``(assignments, rest)``: each assignment is a (name, expanded
+    value) pair, values expanded quote-aware but never globbed or word-split
+    (bash rule). The first word that is not an assignment ends the run, so
+    ``cmd X=1`` leaves ``X=1`` as a plain argument. An empty argv yields
+    ``([], argv)``.
+    """
+    n = 0
+    while n < len(argv) and _ASSIGN_RE.match(str(argv[n])):
+        n += 1
+    if n == 0:
+        return [], argv
+    assigns: list[tuple[str, str]] = []
+    for item in argv[:n]:
+        name, _eq, _value = str(item).partition("=")
+        assigns.append((name, expand_assignment_value(item, env, offset=len(name) + 1)))
+    return assigns, list(argv[n:])
 
 
 class Executor:
@@ -386,6 +417,70 @@ class Executor:
         return "" if failed else "".join(chunks)
 
     def run_command(
+        self,
+        argv: list[str],
+        redirects: Redirects | None = None,
+        background: bool = False,
+    ) -> Any:
+        """Run a single command, with shell-side assignment (bash convenience).
+
+        A leading word matching ``NAME=...`` is an assignment, never a command
+        name. Python-first: lines that parse as Python never reach here
+        (``_wants_python`` owns them), so a bare ``X=abc`` stays Python; what
+        arrives is the convenience form — ``x=$(cmd)``, ``X=$Y``, ``FOO=bar
+        cmd``. Values are var/tilde-expanded, never globbed or word-split
+        (bash rule).
+
+        * Every word an assignment → bare assignment stored in the shared
+          namespace (a shell variable: ``$VAR`` expansion and Python see it;
+          the environment does not — like bash, children see it only via
+          ``export``, which does not exist yet). Redirects still apply and
+          ``$?`` is set to 0 (``X=1 > f`` creates/truncates f).
+        * Assignments before a command → per-command environment prefixes that
+          join only that command's environment and do not persist.
+        * Assignment to a shell-managed name (``sys``, ``shell``,
+          ``last_exit_code``) is refused: report on stderr, exit 1.
+
+        Args and return value: as for _run_command_impl (same contract).
+        """
+        if not argv:
+            return self._run_command_impl(argv, redirects, background)
+        env = self._get_namespace()
+        assigns, rest = _split_assignments(argv, env)
+        if not assigns:
+            return self._run_command_impl(argv, redirects, background)
+        for name, _value in assigns:
+            if name in _SHELL_MANAGED_NAMESPACE:
+                print(
+                    f"pyshell: cannot assign to shell-managed name: {name}",
+                    file=sys.stderr,
+                )
+                self._set_exit_code(1)
+                return None
+        if not rest:
+            # Bare assignment(s): shell variables in the shared namespace.
+            for name, value in assigns:
+                env[name] = value
+            # Delegate with no command so a bare redirect still applies.
+            return self._run_command_impl([], redirects, background)
+        # Prefix form: the assignments join the command's environment for its
+        # duration and do not persist (bash). Every spawn path builds its env
+        # from os.environ at spawn time (subprocess_env()), and children copy
+        # it then — so a temporary os.environ update covers foreground,
+        # background, job control, and builtins alike.
+        saved = {name: os.environ.get(name) for name, _value in assigns}
+        try:
+            for name, value in assigns:
+                os.environ[name] = value
+            return self._run_command_impl(rest, redirects, background)
+        finally:
+            for name, old in saved.items():
+                if old is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = old
+
+    def _run_command_impl(
         self,
         argv: list[str],
         redirects: Redirects | None = None,
@@ -976,7 +1071,8 @@ class Executor:
             is_python = bool(seg_text) and parse_line(seg_text)[0] == "python"
         if is_python:
             return "python"
-        expanded = expand_command_argv(list(segments[j]), env)
+        _assigns, stage_argv = _split_assignments(list(segments[j]), env)
+        expanded = expand_command_argv(stage_argv, env)
         name = expanded[0] if expanded else ""
         if name in ("true", "false"):
             return "truefalse"
@@ -1153,7 +1249,24 @@ class Executor:
                     if last_code != 0:
                         break
                     continue
+                # Shell-side assignment (bash convenience): leading NAME=...
+                # words are a per-stage environment prefix, not a command.
+                # The builtin branch below re-dispatches the raw segment
+                # through run_command, whose wrapper applies the same split;
+                # here it matters for classification and for the external
+                # spawn's env.
+                stage_assigns, argv = _split_assignments(argv, env)
                 argv = expand_command_argv(argv, env)
+                if not argv:
+                    # All-assignment stage: bash runs every stage in a
+                    # subshell, so the variable dies with the stage — a
+                    # silent no-op that keeps the chain unbroken.
+                    _close_stream(chain_stream)
+                    chain_stream = None
+                    chain_proc = None
+                    last_stdout = ""
+                    last_code = 0
+                    continue
                 name, args = argv[0], argv[1:]
                 if name in ("true", "false"):
                     # Closing the chain pipe SIGPIPEs the producer, so
@@ -1320,13 +1433,18 @@ class Executor:
                     proc_stderr = stderr_f
                 else:
                     proc_stderr = sys.stderr
+                stage_env = subprocess_env()
+                if stage_assigns:
+                    # Per-stage environment prefixes (shell-side assignment):
+                    # they join this stage's env only, never the shell's.
+                    stage_env.update(dict(stage_assigns))
                 try:
                     proc = subprocess.Popen(
                         resolved,
                         stdin=proc_stdin,
                         stdout=proc_stdout,
                         stderr=proc_stderr,
-                        env=subprocess_env(),
+                        env=stage_env,
                         text=True,
                     )
                     if chain_in is not None:
@@ -1460,7 +1578,15 @@ class Executor:
                 _close_stream(prev_out)
                 prev_out = None
                 continue
+            stage_assigns, argv = _split_assignments(argv, env)
             argv = expand_command_argv(argv, env)
+            if not argv:
+                # All-assignment stage: the variable dies with the stage
+                # (bash runs stages in subshells) — keep the chain unbroken
+                # so the next stage reads EOF, like the true/false no-op.
+                _close_stream(prev_out)
+                prev_out = subprocess.DEVNULL
+                continue
             name = argv[0]
             if name in ("true", "false"):
                 # No-op stages need no process; keep the chain unbroken and
@@ -1522,10 +1648,14 @@ class Executor:
                     _close_stream(prev_out)
                     prev_out = None
                     break
+                stage_env = subprocess_env()
+                if stage_assigns:
+                    # Per-stage environment prefixes (shell-side assignment).
+                    stage_env.update(dict(stage_assigns))
                 kwargs: dict[str, Any] = {
                     "args": resolved,
                     "shell": False,
-                    "env": subprocess_env(),
+                    "env": stage_env,
                     "stdin": proc_stdin,
                     "stdout": proc_stdout,
                     "stderr": proc_stderr,

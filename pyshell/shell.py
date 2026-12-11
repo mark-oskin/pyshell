@@ -57,6 +57,17 @@ _SUBST_SYNTAX_CHARS = frozenset(";'\"`()<>|&\\$#~")
 # the guard only stops runaway recursion, and reports when it trips).
 _SUBST_MAX_DEPTH = 20
 
+# Head of a shell-side assignment word (NAME=). A $(...) or `...` substitution
+# in the right-hand side of one is quoted as a single field — bash never
+# word-splits assignment-RHS output, so `x=$(echo a b)` binds "a b" as one
+# value (the executor's assignment split then stores it in the namespace).
+_ASSIGN_HEAD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _quote_substitution_field(text: str) -> str:
+    """Wrap substitution output as one single-quoted field (assignment RHS)."""
+    return "'" + text.replace("'", "'\\''") + "'"
+
 
 def _protect_substitution_output(text: str, in_dq: bool) -> str:
     """Return command-substitution output in a form that survives re-tokenization.
@@ -1235,8 +1246,15 @@ class Shell:
         i = 0
         n = len(line)
         in_dq = False
+        # Line index where the current word began: a substitution whose word
+        # prefix matches NAME= is an assignment RHS (quoted as one field).
+        word_start = 0
         while i < n:
             c = line[i]
+            if not in_dq and (c.isspace() or c in ";|&<>()"):
+                # Word boundary (quotes and backslash escapes keep a word
+                # together — they are consumed by the branches below).
+                word_start = i + 1
             if c == "\\" and i + 1 < n:
                 result.append(line[i : i + 2])
                 i += 2
@@ -1266,8 +1284,13 @@ class Shell:
                     continue
                 sub = line[i + 1 : j].strip()
                 out = self._capture_substitution(sub).rstrip("\n")
-                result.append(_protect_substitution_output(out, in_dq))
+                if not in_dq and _ASSIGN_HEAD_RE.match(line[word_start:i]):
+                    # Assignment RHS: quote as one field (bash: no word split).
+                    result.append(_quote_substitution_field(out))
+                else:
+                    result.append(_protect_substitution_output(out, in_dq))
                 i = j + 1
+                word_start = i
                 continue
             if c == "$" and i + 1 < n and line[i + 1] == "(":
                 depth_paren = 1
@@ -1298,8 +1321,14 @@ class Shell:
                 if depth_paren == 0:
                     sub = line[i + 2 : j - 1].strip()
                     out = self._capture_substitution(sub).rstrip("\n")
-                    result.append(_protect_substitution_output(out, in_dq))
+                    if not in_dq and _ASSIGN_HEAD_RE.match(line[word_start:i]):
+                        # Assignment RHS: quote as one field (bash: no word
+                        # split), so `x=$(echo a b)` binds the whole value.
+                        result.append(_quote_substitution_field(out))
+                    else:
+                        result.append(_protect_substitution_output(out, in_dq))
                     i = j
+                    word_start = i
                     continue
                 result.append(c)
                 i += 1

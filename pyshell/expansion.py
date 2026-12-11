@@ -93,6 +93,38 @@ def expand_tilde(s: str) -> str:
     return os.path.expanduser(s)
 
 
+def expand_assignment_value(item: Any, env: dict[str, Any], offset: int = 0) -> str:
+    """Expand the right-hand side of a shell-side assignment (bash rule).
+
+    Quote-aware like expand_command_argv, but never globs: single-quoted
+    words stay literal, double-quoted and unquoted words get $VAR expansion,
+    and an unquoted value starting with ~ also expands the tilde. Backslash
+    escapes are preserved as literal characters.
+
+    Args:
+        item: Token (Word or plain str) holding the assignment value.
+        env: Environment for $VAR expansion (namespace-first).
+        offset: Index within the token where the value starts (``len(name) + 1``
+            for a full ``NAME=value`` word); the prefix is passed through
+            unexpanded.
+
+    Returns:
+        The expanded value as a plain string.
+    """
+    text = str(item)
+    quote = _quote_of(item)
+    if quote == "'":
+        return text[offset:]
+    mask = _mask_of(item, text)
+    s = _expand_vars_masked(text[offset:], env, mask[offset:])
+    if quote == '"':
+        return s
+    # Unquoted: tilde at the value's start (bash expands X=~/bin), never glob.
+    if text[offset:].startswith("~") and mask[offset] == "n":
+        s = os.path.expanduser(s)
+    return s
+
+
 def expand_glob_argv(argv: list[str]) -> list[str]:
     """Expand tokens containing *, ?, or ** into matching file paths.
 
