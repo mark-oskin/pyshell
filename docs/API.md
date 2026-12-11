@@ -21,6 +21,8 @@ Quick index of modules and functions for navigation and tooling. Use “Search i
 | **main()** → int | Parse argv; run interactive REPL, script (extra args → `sys.argv[1:]`), or `-c` command. Returns exit code. |
 | **_print_usage()** → None | Print usage and options to stdout. |
 | **run_script(path, script_args=None)** → int | Execute a pyshell script file; script_args are exposed as sys.argv[1:] (restored afterwards). Returns exit code. |
+| **_ends_with_odd_backslashes(s)** → bool | True when s ends with a live continuation backslash (odd trailing run); an even run is a series of escaped backslashes — a complete line, bash-style. |
+| **_protect_substitution_output(text, in_dq)** → str | Make substitution output survive re-tokenization: inside double quotes escape ``\\``, ``"``, ``$``, backtick; outside, protection is **per word** — split on IFS whitespace, single-quote-wrap (``'\\''`` trick for embedded quotes) only the fields containing shell syntax chars, splice the rest through verbatim so field splitting and globbing still apply (bash semantics). |
 
 ### Class: ShellHelper
 
@@ -28,7 +30,7 @@ Exposed as `shell` in the Python namespace. **Script API** for Python code and p
 
 | Method | Description |
 |--------|-------------|
-| **run(cmd, background=False)** → int | Run one shell command line; return exit code. background=True runs in background (adds to job list). |
+| **run(cmd, background=False)** → int | Run one shell command line; return exit code. background=True runs in background (adds to job list). An unresolvable command reports bash-style and returns 127 (the NameError Python dispatch would raise); builtin output that is *returned* (pwd, `cd -`) is printed here too. |
 | **capture(cmd)** → tuple[str, int] | Run command, return (stdout string, exit code). |
 | **cd(path)** | Change directory; no args = home, `'-'` = previous (`OLDPWD`). Tracks `OLDPWD` on every successful change. |
 | **pwd()** → str | Current working directory. |
@@ -53,30 +55,32 @@ Exposed as `shell` in the Python namespace. **Script API** for Python code and p
 | **_add_history(line)** | Append line to in-memory history. |
 | **_load_history()** | Load history from ~/.pyshell_history. |
 | **_save_history()** | Write history to ~/.pyshell_history (last 2000 entries). |
-| **_get_completions(line, cursor)** → list[str] | Tab completion list (commands, paths, $vars) for word at cursor. Path prefixes expand `~` (a `~/...` prefix completes against the home directory). |
+| **_get_completions(line, cursor)** → list[str] | Tab completion list (commands, paths, $vars) for word at cursor. Path prefixes expand `~` (a `~/...` prefix completes against the home directory); path completion matches the word's *file part* (`sub/al` completes `sub/alpha.txt`), case-insensitively. |
 | **_has_unclosed_delimiters(text)** → bool | True if more input needed (unclosed quotes/brackets). |
 | **_find_matching_paren(s, open_idx)** → int | Index of matching ')'; -1 if not found. |
 | **_is_subshell(line)** → bool | True if line is ( ... ) subshell form. |
 | **_extract_subshell_content(line)** → str | Content between ( and ) for subshell. |
+| **_parse_subshell(line)** → tuple[str, Redirects, bool] \| None | Split a leading `( ... )` form into (inner, trailing redirects, unsupported). `unsupported` is True when a pipeline, background, list, or conditional operator follows the closing `)` (needs forked job control). |
+| **_run_subshell(inner, redirects=None)** | Run the inner line in a child pyshell process; with redirects (bash: `(echo hi) > f`) the child's streams wire to the targets instead of being captured and echoed. Exit code set via **_exit_from_returncode**. |
 | **_eval(line)** | Evaluate one logical line: prune finished jobs → alias expansion → subshell → **_wants_python** dispatch → `run_python` or **_run_shell_line**. |
-| **_eval_command_list(line)** | Run `;`- and bare-`&`-separated segments in order (**parser.split_command_list**); a `&` segment runs in the background; each is dispatched on its own; the last segment's result/exit code wins. |
-| **_wants_python(line)** → bool | AST-aware dispatch: shell wins on top-level `\|`/`&&`/`\|\|`/trailing `&` or when the first word names a command (alias, builtin, path, PATH-resolvable); bare namespace names and everything else valid run as Python. A separator-containing word is a path only when it starts `./`, `../`, `~`, `/`, or its first component is an existing directory — arithmetic like `1/0` stays Python. |
+| **_eval_command_list(line)** | Run `;`- and bare-`&`-separated segments in order (**parser.split_command_list**); a `&` segment runs in the background; each is dispatched on its own; every segment's returned output prints as it runs and only the last result is returned (the REPL prints it), so the last segment's result/exit code wins. |
+| **_wants_python(line)** → bool | AST-aware dispatch: shell wins on top-level `\|`/`&&`/`\|\|`/trailing `&`, when a command name is glued to `;`/`&` (`pwd;` is a command list), or when the first word names a command (alias, builtin, path, PATH-resolvable); bare namespace names and everything else valid run as Python. A separator-containing word is a path only when it starts `./`, `../`, `~`, `/`, or its first component is an existing directory — arithmetic like `1/0` stays Python. |
 | **_run_shell_line(line, expand_subst=True, background=False)** | Expand command substitution, then run `;`/`&` command list / conditional chain / pipeline / command via **parser** and **executor**. Pipeline stages get their own redirects. |
-| **_eval_conditional(chain)** | Run &&/|| chain with bash semantics (skipped segments do not change the tracked status). |
+| **_eval_conditional(chain)** | Run &&/|| chain with bash semantics (skipped segments do not change the tracked status); every executed segment's returned output prints as it runs, only the last is returned. A trailing `&` on the whole chain runs the chain in the foreground without detaching a phantom background job (backgrounding a chain needs fork). |
 | **_eval_one(cmd_line, background=False)** | Dispatch one segment (no conditional splitting); substitutions not re-expanded. |
 | **_read_editable(prompt)** → str \| None | Read one line with the prompt_toolkit (TTY). |
-| **_read_line()** → str \| None | Read one logical line (backslash/delimiter continuation, then block mode: blank line or dedented line ends it; dedented lines are pushed back via `_pending_lines`); multiline history bypasses re-prompting. |
-| **_line_complete(line)** → bool | False when the line ends with `\`, has unclosed delimiters, or is a Python block header missing its body. |
-| **_iter_script_lines(content)** | Iterator of logical lines for scripts/`.pyshellrc`/`source` files: backslash strip/keep per module function `_newline_continuation`, and block headers accumulate while lines stay indented deeper (first dedented line ends the block and is re-processed). |
+| **_read_line()** → str \| None | Read one logical line (odd-run backslash/delimiter continuation, then block mode: blank line or dedented line ends it; dedented lines are pushed back via `_pending_lines`); multiline history bypasses re-prompting. |
+| **_line_complete(line)** → bool | False when the line ends with an odd run of `\` (**_ends_with_odd_backslashes** — an even run is escaped backslashes, a complete line), has unclosed delimiters, or is a Python block header missing its body. |
+| **_iter_script_lines(content)** | Iterator of logical lines for scripts/`.pyshellrc`/`source` files: backslash strip/keep per module function `_newline_continuation` and odd-run parity per **_ends_with_odd_backslashes**, and block headers accumulate while lines stay indented deeper (first dedented line ends the block and is re-processed). |
+| **_run_and_capture(line)** → tuple[str, int] | Run one line with stdout wired to a real pipe and capture the output (reader thread drains it, so large output cannot deadlock). Contains SystemExit (`exit` inside `$(...)` ends only the substitution) and restores `_running` so a captured exit() cannot end the REPL loop; returns (output, exit code). |
 | **_capture_substitution(sub)** → str | Run one command substitution with a recursion guard; return its stdout. |
-| **_expand_command_substitution(line)** → str | Replace ``$(...)`` / backtick substitutions (quote-aware ``$( )`` scan); output is passed through **_protect_substitution_output** so syntax characters in it are not re-parsed as operators or re-expanded. |
-| **_protect_substitution_output(text, in_dq)** → str | Make substitution output survive re-tokenization literally: escape ``\\``, ``"``, ``$``, backtick inside double quotes; single-quote-wrap outside when the text contains shell syntax chars (otherwise spliced verbatim so word splitting/globbing still apply). |
+| **_expand_command_substitution(line)** → str | Replace ``$(...)`` / backtick substitutions (quote-aware ``$( )`` scan); output is passed through **_protect_substitution_output** so syntax characters in it are not re-parsed as operators or re-expanded. A depth guard (**_SUBST_MAX_DEPTH** = 20) stops runaway nesting: at the limit the line is left unexpanded with a stderr warning. |
 | **get_history()** → list[str] | Return history list (for history builtin). |
 | **request_exit(code)** | Set _running=False and raise SystemExit. |
 
 #### Multiline input (`_read_line`)
 
-Continuation while the line is incomplete (**_line_complete**): trailing `\`, unclosed delimiters (quotes/brackets; `#` comments skipped), or a Python block header missing its body. A trailing `\` joins with a plain newline when the text before it has a top-level shell operator, is a block header, or is complete Python; otherwise the backslash is kept for Python explicit continuation. Block headers keep reading until a blank line or a dedented line (pushed back for the next logical line).
+Continuation while the line is incomplete (**_line_complete**): an odd trailing run of `\` (**_ends_with_odd_backslashes**), unclosed delimiters (quotes/brackets; `#` comments skipped), or a Python block header missing its body. A trailing `\` joins with a plain newline when the text before it has a top-level shell operator, is a block header, or is complete Python; otherwise the backslash is kept for Python explicit continuation. Block headers keep reading until a blank line or a dedented line (pushed back for the next logical line).
 
 Embedded `\n` from recalled history skips all of this. Pipeline lines with unquoted `|` need `\` on each continued line because block detection does not apply to shell prefixes like `cat f |`.
 
@@ -99,10 +103,10 @@ Embedded `\n` from recalled history skips all of this. Pipeline lines with unquo
 | Function | Description |
 |----------|-------------|
 | **Word** | ``str`` subclass carrying ``quote`` (``""``/``"'"``/``'"'``) and ``esc`` (per-character escape mask, ``"l"`` = literal). Compares equal to plain strings. |
-| **tokenize(line)** → list[Word] | Split into words: strips quotes (recording context), resolves backslash escapes outside single quotes, splits operators (``\|``, ``\|\|``, ``&&``, ``&``, ``>``, ``>>``, ``<``, ``<<<``, fd forms) regardless of spacing, drops ``#`` comments that start a word. |
+| **tokenize(line)** → list[Word] | Split into words: strips quotes (recording context), resolves backslash escapes outside single quotes, splits operators (``\|``, ``\|\|``, ``&&``, ``&``, ``>``, ``>>``, ``<``, ``<<<``, fd forms) regardless of spacing, drops ``#`` comments that start a word. Digits form an fd prefix only when bare — quoted/escaped digits (``"2">f``, ``\2>f``) are an argument plus a plain redirect (bash). ``#`` after an empty quoted word (``""#x``) is a literal argument character. An unclosed quote at end of input keeps the quote character in the word (``echo don't`` → ``don't``; bash errors, pyshell stays lenient). |
 | **is_plain_word(word)** → bool | True when ``word`` carries no quote or backslash-escape context (plain ``str`` items count as plain). Operators act only on plain words. |
 | **is_operator(word, text)** → bool | True when ``word`` is the unquoted, unescaped operator ``text`` (a word produced from backslash escapes is a literal argument, never an operator). |
-| **is_comment_at(line, i)** → bool | True when ``line[i]`` is a ``#`` starting a comment (line start, after whitespace, or after an operator; callers must be outside quotes). |
+| **is_comment_at(line, i)** → bool | True when ``line[i]`` is a ``#`` starting a comment (line start, after whitespace including a newline, or after an operator; callers must be outside quotes). |
 | **has_top_level_shell_op(line)** → bool | True when the line has an unquoted top-level ``\|``, ``&&``, ``\|\|``, or trailing ``&`` (quotes, triple-quoted strings, comments, and bracketed regions skipped; redirects deliberately excluded). |
 
 Constants: **QUOTE_NONE/QUOTE_SINGLE/QUOTE_DOUBLE**, **PIPE/PIPE_OR/AND_AND/BACKGROUND**, **REDIRECT_OPS**, **FD_REDIRECT_RE**, **FD_DUP_RE**.
@@ -113,19 +117,19 @@ Constants: **QUOTE_NONE/QUOTE_SINGLE/QUOTE_DOUBLE**, **PIPE/PIPE_OR/AND_AND/BACK
 
 | Function | Description |
 |----------|-------------|
-| **parse_line(line)** → tuple | Classify line: ("python", source) or ("command", argv) or ("pipeline", list of argv). argv words are **tokenizer.Word** (str-compatible). Path-qualified argv[0] (``dir/script``) is always a command; bare Python operators between words (``a + b``) classify as Python. |
+| **parse_line(line)** → tuple | Classify line: ("python", source) or ("command", argv) or ("pipeline", list of argv). argv words are **tokenizer.Word** (str-compatible). Path-qualified argv[0] (``dir/script``) is always a command; bare Python operators between words (``a + b``) classify as Python. Lines with a top-level ``&&``/``\|\|`` are never classified as pipelines (bash binds ``\|`` tighter; the shell routes conditionals through **split_conditional**). |
 | **is_complete_python(source)** → bool | True if source is syntactically complete Python (module mode). |
 | **python_block_continuation_needed(source)** → bool | True when source is a compound header (e.g. `for`/`while`/`if`) still missing its body. |
 | **_is_single_identifier(line)** → bool | True if line is exactly one identifier. |
 | **_is_python(line)** → bool | True if line parses as valid Python. |
 | **_is_shell_command_expression(line)** → bool | True when ast parses the line as a simple expression like ``ls -la`` (shell flags); False when bare Python operators appear between words. |
-| **has_unquoted_redirect_or_background(line)** → bool | True if redirect tokens or trailing & outside quotes (tokenizer-based; malformed input does not raise). |
-| **_split_pipeline(line)** → list[str] | Split by unquoted, unescaped \| respecting quotes and backslash escapes (escape pairs preserved in segment text); segment strings. |
-| **has_conditional(line)** → bool | True if unquoted, unescaped && or \|\|. |
+| **has_unquoted_redirect_or_background(line)** → bool | True if redirect tokens (including bare ``>&N`` duplicates) or trailing & are present outside quotes and escapes (tokenizer-based; malformed input does not raise). |
+| **_split_pipeline(line)** → list[str] | Split by unquoted, unescaped \| respecting quotes and backslash escapes (escape pairs preserved in segment text); ``\|\|`` connectors stay in segment text (not split points); segment strings. |
+| **has_conditional(line)** → bool | True if unquoted, unescaped && or \|\| outside ``#`` comments. |
 | **split_conditional(line)** → list[tuple] | Split by unquoted, unescaped &&/\|\|; [(segment, connector), ...]; segments are raw text (quotes and backslash escapes preserved). |
 | **split_sequential(line)** → list[str] | Split by unquoted top-level `;` into raw segments; empty segments dropped. |
-| **split_command_list(line)** → list[tuple] | Split by top-level `;` and bare `&` (never `&&`/`||`, which are conditional connectors) into [(segment, terminator), ...]; terminator is ";", "&", or None for the last segment. Quotes, escapes, and comments honored exactly as in split_sequential; empty segments dropped. |
-| **parse_redirects(line)** → tuple | (argv, redirects, background). argv words are **Word**; redirects: (op, target Word or None) with op in `>`, `>>`, `<`, `<<<`, `2>`, `2>>`, `2>&1`, `>&2`, `1>&2` (target None for the duplicate forms). Operators split regardless of spacing; dangling operators and ``<<`` (heredoc, unsupported) stay in argv. |
+| **split_command_list(line)** → list[tuple] | Split by top-level `;` and bare `&` (never `&&`/`||`, which are conditional connectors, and never the `&` inside an fd-duplicate redirect `2>&1`/`>&2`, which belongs to the operator) into [(segment, terminator), ...]; terminator is ";", "&", or None for the last segment. Quotes, escapes, and comments honored exactly as in split_sequential; empty segments dropped. |
+| **parse_redirects(line)** → tuple | (argv, redirects, background). argv words are **Word**; redirects: (op, target Word or None) with op in `>`, `>>`, `<`, `<<<`, `2>`, `2>>`, `2>&1`, a bare `>&N` duplicate (e.g. `>&2`; other N are warned and ignored by the executor), `1>&2` (target None for the duplicate forms). Operators split regardless of spacing; dangling operators and ``<<`` (heredoc, unsupported) stay in argv. |
 
 ---
 
@@ -149,10 +153,10 @@ Constants: **QUOTE_NONE/QUOTE_SINGLE/QUOTE_DOUBLE**, **PIPE/PIPE_OR/AND_AND/BACK
 | **get_jobs()** → list[dict] | Snapshot of job list: id, cmd, status ('running'\|'stopped'\|'done'), pid. |
 | **_prune_finished_jobs()** | Drop finished background jobs with a bash-style `[id] Done` notice on stderr; called at the start of every Shell._eval. |
 | **run_python(source, original_line)** | Execute Python source; return value for expressions. |
-| **run_command(argv, redirects, background)** | Run one command (builtin or external). argv entries may be **tokenizer.Word** (quote-aware expansion). Builtins honor the command's redirects (**_run_builtin_with_redirects**: sys.stdout/sys.stderr/sys.stdin are pointed at the redirect targets for the builtin's duration; returned output like pwd/dirs is written to a stdout target, or returned to the caller when there is none — bash: `pwd > f` writes f). An empty argv with redirects still applies them (bash: `> f` creates/truncates f) with exit code 0, or 1 when a target cannot open. Background output goes to **sys.stdout** when it has a fileno (bash prints background output), else it is discarded; job notices (`[id] pid`) go to **stderr** so they never pollute captured stdout. |
-| **run_pipeline(segments, redirects, background, segment_sources=None, segment_redirects=None, segment_python=None)** | Run pipeline. Redirects apply **per stage**: with **segment_redirects** each stage gets its own list; otherwise the legacy single list is split (**_normalize_stage_redirects**: stdin ops to the first stage, output ops to the last). **segment_python** is the caller's per-stage Python classification (the shell passes `_wants_python` per segment so a stage runs exactly like the same line standalone); when absent, stages are classified with **parse_line**. With **segment_sources**, Python stages run in the REPL namespace (prior stdout → **sys.stdin**); builtins run in-process as stages. `exit`/SystemExit in a stage ends the stage with its code, not the shell. Background: all-external pipelines run as one job holding every stage; Python-stage pipelines warn and run in the foreground. |
+| **run_command(argv, redirects, background)** | Run one command (builtin or external). argv entries may be **tokenizer.Word** (quote-aware expansion). Builtins honor the command's redirects (**_run_builtin_with_redirects**: sys.stdout/sys.stderr/sys.stdin are pointed at the redirect targets for the builtin's duration; returned output like pwd/dirs is written to a stdout target, or returned to the caller when there is none — bash: `pwd > f` writes f). An empty argv with redirects still applies them (bash: `> f` creates/truncates f) with exit code 0, or 1 when a target cannot open. Background output goes to **sys.stdout** when it has a fileno (bash prints background output), else it is discarded; job notices (`[id] pid`) go to **stderr** so they never pollute captured stdout. sys.stdout is flushed at entry so earlier buffered Python output reaches the pipe before child output (source order). |
+| **run_pipeline(segments, redirects, background, segment_sources=None, segment_redirects=None, segment_python=None)** | Run pipeline. Redirects apply **per stage**: with **segment_redirects** each stage gets its own list; otherwise the legacy single list is split (**_normalize_stage_redirects**: stdin ops to the first stage, output ops to the last). **segment_python** is the caller's per-stage Python classification (the shell passes `_wants_python` per segment so a stage runs exactly like the same line standalone); when absent, stages are classified with **parse_line**. With **segment_sources**, Python stages run in the REPL namespace (prior stdout → **sys.stdin**); builtins run in-process as stages. `exit`/SystemExit in a stage ends the stage with its code, not the shell. Background: all-external pipelines run as one job holding every stage; pipelines with Python stages — or builtin stages other than `true`/`false` no-ops — warn and run in the foreground. |
 | **_run_pipeline_background(segments, redirects, segment_redirects=None)** | Start an all-external pipeline as one background job (chained with pipes; not waited). Each stage applies its own redirects; a non-last stage with a stdout redirect writes to the target and creates **no** pipe (the next stage sees EOF, bash-style). `true`/`false` stages still create/truncate their redirect targets. The parent closes each pipe read end after handing it to the next child (no fd leaks; `yes | true &` does not hang). Job notices go to **stderr**. |
-| **_run_python_pipeline_stage(source, stdin_text)** → str | Execute one Python pipeline stage; return captured stdout for the next stage (reader thread drains the pipe, so large output cannot deadlock). |
+| **_run_python_pipeline_stage(source, stdin_text, stdin_file=None)** → str | Execute one Python pipeline stage; return captured stdout for the next stage (reader thread drains the pipe, so large output cannot deadlock). An explicit ``<`` redirect (**stdin_file**, from _apply_redirects) beats piped **stdin_text** and is wired to sys.stdin (the caller owns and closes it). The stage's expression value becomes its output: strings pass through verbatim (pipe data, no added newline), other values print REPL-style — `2 + 2 \| cat` carries 4 into the pipe. |
 
 #### Jobs and job control
 
@@ -183,6 +187,7 @@ Constants: **QUOTE_NONE/QUOTE_SINGLE/QUOTE_DOUBLE**, **PIPE/PIPE_OR/AND_AND/BACK
 | **_apply_redirects(redirects)** → tuple | (stdout_f, stderr_f, stdin_f, stderr_to_stdout). Honors redirect order (bash semantics for ``2>&1`` vs ``>``); ``>&2``/``1>&2`` send stdout to the open stderr file when there is one, else a duplicate of the real stderr fd (never ``sys.stderr`` itself, so callers can always close what they get); unknown fd forms warn and are ignored. On a failed open, closes every stream already opened for the set and re-raises **OSError** (callers report via **_report_redirect_error** and exit 1). |
 | **_report_redirect_error(e)** | Print a bash-style error (``pyshell: <target>: <strerror>``) for a failed redirect open. |
 | **_system_exit_code(e)** → int | Exit status for a caught SystemExit: None → 0, an int → itself, anything else → 1. |
+| **_exit_from_returncode(code)** → int | Normalize a subprocess returncode into a shell exit code: None → 0, negative (killed by signal N) → 128 + N (bash-style), else unchanged. Used at every returncode → exit-code conversion. |
 | **_normalize_stage_redirects(segments, redirects, segment_redirects)** | Per-stage redirect lists for pipelines; returns **segment_redirects** as-is when given, else splits the legacy list (stdin ops → first stage, output ops → last). |
 | **_process_stopped(proc)** → bool | True if a Popen-managed child is stopped (WNOHANG peek). Consumed exit/signal statuses are synced into ``proc.returncode`` so a later ``poll()``/``wait()`` cannot hit ECHILD and misreport 0. |
 | **_run_builtin_jobs(jobs)** | Print job list (id, pid, status, cmd). |
@@ -209,7 +214,7 @@ Command PATH resolution lives in **pyshell.command_resolve** (see below).
 | Function | Description |
 |----------|-------------|
 | **path_lookup_names(name)** → list[str] | Ordered PATH names to try (``program`` → ``program``, ``program.py``; ``program.`` → ``program.py``). |
-| **resolve_command_argv(argv, \*, path_env=None)** → list \| None | Resolve ``argv[0]``; non-executable ``.py`` on PATH runs via ``sys.executable``. |
+| **resolve_command_argv(argv, \*, path_env=None)** → list \| None | Resolve ``argv[0]``. Unqualified: non-executable ``.py`` on PATH runs via ``sys.executable``; other non-executable files on PATH resolve to themselves so the exec reports permission denied (126, bash-style) instead of command-not-found (127). Path-qualified (``./prog``): the literal path only — no ``.py`` fallback (bash: ``./prog`` with only ``./prog.py`` is 127), and an explicit ``./prog.py`` execs directly (non-executable → 126); the trailing-dot shorthand (``prog.`` → ``prog.py``) may still run via the interpreter. |
 | **lookup_command(name, \*, path_env=None)** → str \| None | Path for ``which`` / ``type`` (script path when run via Python). Successful lookups are cached (keyed by name and PATH); misses are not, so late arrivals still resolve. |
 
 ---
@@ -226,11 +231,11 @@ Command PATH resolution lives in **pyshell.command_resolve** (see below).
 | Function | Description |
 |----------|-------------|
 | **run_mkdir(argv)** → bool | Create dirs; -p for parents. Return True if all ok; False (with a stderr message) on unrecognized options or missing operands. |
-| **run_cat(argv)** → str | Print file contents (Windows builtin). |
+| **run_cat(argv)** → tuple[str, int] | Print file contents (Windows builtin). Returns (contents, exit code): exit 1 when any file could not be read, with a bash-style plain-strerror message on stderr; good files still concatenate. |
 | **run_echo(argv)** → str | Print args; -n = no newline (Windows builtin). |
-| **run_ls_dir(argv)** → str | List directory like ls (Windows builtin). |
-| **make_builtins(exit_callback, get_history, aliases, set_prompt, set_exit_code)** → dict | Build namespace of Python callables (cd, pwd, run, help, etc.). run()/run_capture() record their exit code via set_exit_code. |
-| **run_builtin_command(name, args)** → str \| int \| None | Run builtin by name; an int return is the exit code (e.g. `cd -` without `OLDPWD` → 2); None if not a builtin. |
+| **run_ls_dir(argv)** → tuple[str, int] | List directory like ls (Windows builtin). Returns (listing, exit code). Errors (missing files, permission denied) go to **stderr** and set the code to 1 while the rest still lists; an unrecognized ``--`` option prints the error plus usage to stderr and lists nothing (exit 1); entries sort interleaved by name (no dirs-first grouping); ``path:`` headers appear only for multiple operands, as bash. |
+| **make_builtins(exit_callback, get_history, aliases, set_prompt, set_exit_code)** → dict | Build namespace of Python callables (cd, pwd, run, help, etc.). run()/run_capture() record their exit code via set_exit_code (signal death normalizes to 128+N); run_capture decodes output with ``errors="replace"`` so undecodable bytes cannot crash the shell. |
+| **run_builtin_command(name, args)** → str \| int \| None | Run builtin by name; an int return is the exit code (e.g. `cd -` without `OLDPWD` → 2, `help nosuchtopic` → 1); None if not a builtin. `cd` joins args **without** stripping (bash: `cd "  "` is a bad path, rc 1); `cd` with no args goes home, `cd ""` is a no-op (rc 0), and a missing directory is an error (no home fallback). `env` with operands falls through to the external env (bash: `env FOO=1 cmd` runs cmd). |
 
 ---
 

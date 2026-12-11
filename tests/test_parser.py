@@ -446,3 +446,86 @@ class TestStderrDupParsing(unittest.TestCase):
         self.assertTrue(has_unquoted_redirect_or_background("echo x >&2"))
         self.assertTrue(has_unquoted_redirect_or_background("echo x 2>&1"))
         self.assertFalse(has_unquoted_redirect_or_background('echo ">&2"'))
+
+    def test_bare_dup_no_fd(self):
+        self.assertTrue(has_unquoted_redirect_or_background("cmd >&1"))
+        self.assertTrue(has_unquoted_redirect_or_background("cmd >&3"))
+
+    def test_escaped_operators_not_counted(self):
+        """\\> and \\& are literal arguments, never operators."""
+        self.assertFalse(has_unquoted_redirect_or_background("echo a \\> b"))
+        self.assertFalse(has_unquoted_redirect_or_background("echo a \\&"))
+
+
+class TestFdDupInCommandListSplit(unittest.TestCase):
+    """The & inside 2>&1 / >&2 is part of the operator, not a terminator."""
+
+    def test_dup_before_semicolon(self):
+        self.assertEqual(
+            split_command_list("echo x >&2; pwd"),
+            [("echo x >&2", ";"), ("pwd", None)],
+        )
+
+    def test_fd_dup_before_semicolon(self):
+        self.assertEqual(
+            split_command_list("echo x 2>&1; pwd"),
+            [("echo x 2>&1", ";"), ("pwd", None)],
+        )
+
+    def test_dup_before_background(self):
+        self.assertEqual(
+            split_command_list("echo x >&2 & pwd"),
+            [("echo x >&2", "&"), ("pwd", None)],
+        )
+
+    def test_escaped_gt_then_bare_amp_terminates(self):
+        # "\>" is a literal pair; the following & is a real terminator (bash).
+        self.assertEqual(
+            split_command_list("echo a \\>&2; pwd"),
+            [("echo a \\>", "&"), ("2", ";"), ("pwd", None)],
+        )
+
+
+class TestPipelineVsConditional(unittest.TestCase):
+    """|| is a connector, not a split point; conditional lines are not pipelines."""
+
+    def test_split_pipeline_keeps_or(self):
+        self.assertEqual(_split_pipeline("a || b"), ["a || b"])
+
+    def test_split_pipeline_mixed(self):
+        """bash binds | tighter than ||: the split leaves 'a || b' as one text."""
+        self.assertEqual(_split_pipeline("a || b | c"), ["a || b", "c"])
+
+    def test_parse_line_or_pipe_not_pipeline(self):
+        kind, payload = parse_line("a || b | c")
+        self.assertEqual(kind, "command")
+
+    def test_parse_line_and_pipe_not_pipeline(self):
+        kind, _ = parse_line("echo a && ls | wc")
+        self.assertEqual(kind, "command")
+
+    def test_parse_line_pure_pipeline_still_pipeline(self):
+        kind, _ = parse_line("ls | wc")
+        self.assertEqual(kind, "pipeline")
+
+    def test_has_conditional_skips_comment(self):
+        self.assertFalse(has_conditional("echo a # && b"))
+        self.assertTrue(has_conditional("echo a && b"))
+
+
+class TestBareDupRedirect(unittest.TestCase):
+    """>&N without a leading fd is recognized as a duplicate redirect."""
+
+    def test_dup_to_stdout(self):
+        argv, redirects, _ = parse_redirects("cmd >&1")
+        self.assertEqual([str(w) for w in argv], ["cmd"])
+        self.assertEqual(redirects, [(">&1", None)])
+
+    def test_dup_to_stderr(self):
+        _, redirects, _ = parse_redirects("cmd >&2")
+        self.assertEqual(redirects, [(">&2", None)])
+
+    def test_quoted_dup_stays_argument(self):
+        argv, redirects, _ = parse_redirects('cmd ">&2"')
+        self.assertEqual([str(w) for w in argv], ["cmd", ">&2"])
+        self.assertEqual(redirects, [])

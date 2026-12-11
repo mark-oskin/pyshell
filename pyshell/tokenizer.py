@@ -8,8 +8,9 @@ Unlike a plain whitespace split, the tokenizer:
   mask (``Word.esc``) which characters came from an escape, so expansion can
   skip them (``\\$HOME`` stays literal; ``hello\\ world`` is one word);
 - splits shell operators (``|``, ``||``, ``&&``, ``&``, ``>``, ``>>``,
-  ``<``, ``<<<``, and fd forms ``2>``, ``2>>``, ``2>&1``) into standalone
-  words regardless of spacing (``>file``, ``2>err``, ``cmd&``, ``a|b``);
+  ``<``, ``<<<``, and fd forms ``2>``, ``2>>``, ``2>&1``, ``>&2``) into
+  standalone words regardless of spacing (``>file``, ``2>err``, ``cmd&``,
+  ``a|b``);
 - drops ``#`` comments that start a word.
 
 ``Word`` subclasses ``str``, so code (and tests) that compare token lists to
@@ -36,6 +37,8 @@ REDIRECT_OPS = frozenset({">", ">>", "<", "<<<"})
 FD_REDIRECT_RE = re.compile(r"^\d+(?:>>?|<<<)$")
 # fd duplicate: "2>&1"
 FD_DUP_RE = re.compile(r"^\d+>&\d+$")
+# bare fd duplicate without a leading fd: ">&2", ">&1" (stdout -> fd N)
+BARE_DUP_RE = re.compile(r"^>&\d+$")
 
 _LITERAL = "l"
 _NORMAL = "n"
@@ -80,18 +83,23 @@ def tokenize(line: str) -> list[Word]:
     mask: list[str] = []
     word_quote = QUOTE_NONE
     quote = QUOTE_NONE
+    pending_quote_idx: int | None = None  # re-insertion point for an unclosed quote char
+    word_started = False  # True once the current word has any content (quotes count)
     i = 0
     n = len(line)
 
     def flush() -> None:
-        nonlocal word_quote
-        if buf:
+        nonlocal word_quote, word_started
+        # word_started (not just buf) keeps empty quoted words ("" and ''):
+        # bash passes them through as real arguments (`set -- ""; echo $#` → 1).
+        if buf or word_started:
             w = Word("".join(buf), word_quote)
             w.esc = "".join(mask)
             words.append(w)
             buf.clear()
             mask.clear()
         word_quote = QUOTE_NONE
+        word_started = False
 
     while i < n:
         c = line[i]
@@ -99,6 +107,7 @@ def tokenize(line: str) -> list[Word]:
             # Inside single quotes every character is literal (no escapes).
             if c == "'":
                 quote = QUOTE_NONE
+                pending_quote_idx = None
             else:
                 buf.append(c)
                 mask.append(_NORMAL)
@@ -113,6 +122,7 @@ def tokenize(line: str) -> list[Word]:
                 continue
             if c == '"':
                 quote = QUOTE_NONE
+                pending_quote_idx = None
                 if word_quote != QUOTE_SINGLE:
                     word_quote = QUOTE_DOUBLE
                 i += 1
@@ -128,6 +138,7 @@ def tokenize(line: str) -> list[Word]:
             continue
         # Unquoted context.
         if c == "\\" and i + 1 < n:
+            word_started = True
             nxt = line[i + 1]
             if nxt == "\n":
                 i += 2  # line continuation
@@ -137,10 +148,13 @@ def tokenize(line: str) -> list[Word]:
             i += 2
             continue
         if c == "\\":
+            word_started = True
             i += 1  # trailing backslash: drop
             continue
         if c in ("'", '"'):
             quote = c
+            pending_quote_idx = len(buf)
+            word_started = True
             if c == "'":
                 word_quote = QUOTE_SINGLE
             elif word_quote != QUOTE_SINGLE:
@@ -152,7 +166,7 @@ def tokenize(line: str) -> list[Word]:
             i += 1
             continue
         if c == "#":
-            if not buf:
+            if not word_started:
                 break  # comment: rest of line is ignored
             buf.append(c)
             mask.append(_NORMAL)
@@ -160,6 +174,14 @@ def tokenize(line: str) -> list[Word]:
             continue
         if c in "|&<>;":
             prefix = "".join(buf)
+            # An fd prefix counts only when the whole word is bare digits —
+            # unquoted and unescaped (bash: `echo "2">f` passes "2" as an
+            # argument and redirects stdout; `echo \2>f` likewise).
+            bare_fd = (
+                prefix.isdigit()
+                and not word_quote
+                and _LITERAL not in mask
+            )
             if c == "|":
                 flush()
                 if i + 1 < n and line[i + 1] == "|":
@@ -174,7 +196,7 @@ def tokenize(line: str) -> list[Word]:
                 words.append(Word(SEMICOLON))
                 i += 1
                 continue
-            if c == "&" and not (prefix.isdigit() and i + 1 < n and line[i + 1] == ">"):
+            if c == "&" and not (bare_fd and i + 1 < n and line[i + 1] == ">"):
                 flush()
                 if i + 1 < n and line[i + 1] == "&":
                     words.append(Word(AND_AND))
@@ -183,12 +205,14 @@ def tokenize(line: str) -> list[Word]:
                     words.append(Word(BACKGROUND))
                     i += 1
                 continue
-            # "<", ">", or fd-prefixed redirect (digits belong to the operator).
-            if prefix.isdigit():
+            # "<", ">", or fd-prefixed redirect (digits belong to the
+            # operator only when they are bare).
+            if bare_fd:
                 fd = prefix
                 buf.clear()
                 mask.clear()
                 word_quote = QUOTE_NONE
+                word_started = False
             else:
                 fd = ""
                 flush()
@@ -208,8 +232,15 @@ def tokenize(line: str) -> list[Word]:
             continue
         buf.append(c)
         mask.append(_NORMAL)
+        word_started = True
         i += 1
 
+    if quote and pending_quote_idx is not None:
+        # Unclosed quote at end of input: bash errors on it, but pyshell
+        # keeps a stray quote as a literal argument character (shell.py
+        # documents this) — put the quote back where it was written.
+        buf.insert(pending_quote_idx, quote)
+        mask.insert(pending_quote_idx, _NORMAL)
     flush()
     return words
 
@@ -242,7 +273,7 @@ def is_comment_at(line: str, i: int) -> bool:
     if i == 0:
         return True
     prev = line[i - 1]
-    return prev in " \t" or prev in "|&<>;"
+    return prev in " \t\r\n" or prev in "|&<>;"
 
 
 def has_top_level_shell_op(line: str) -> bool:

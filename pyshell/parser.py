@@ -15,6 +15,7 @@ import os
 from pyshell.tokenizer import (
     AND_AND,
     BACKGROUND,
+    BARE_DUP_RE,
     FD_DUP_RE,
     FD_REDIRECT_RE,
     PIPE,
@@ -82,8 +83,11 @@ def parse_line(line: str) -> tuple[str, str | list | list[list[str]]]:
     words = tokenize(line)
 
     # Unquoted | means pipeline (e.g. "ls|wc"); prefer over Python so we don't
-    # run "ls|wc" as Python (which would treat | as bitwise or).
-    if any(is_operator(w, PIPE) for w in words):
+    # run "ls|wc" as Python (which would treat | as bitwise or). Lines with a
+    # top-level &&/|| are conditional lists, not pipelines — bash binds |
+    # tighter than the connectors; the shell routes those through
+    # split_conditional, where each connector segment may itself be a pipeline.
+    if any(is_operator(w, PIPE) for w in words) and not has_conditional(line):
         segments = _split_pipeline(line)
         if len(segments) >= 2:
             return ("pipeline", [tokenize(seg) for seg in segments])
@@ -206,17 +210,17 @@ def has_unquoted_redirect_or_background(line: str) -> bool:
         line: Full input line.
 
     Returns:
-        True if an unquoted >, >>, <, <<<, fd form (2>, 2>>, 2>&1, >&2),
+        True if an unquoted >, >>, <, <<<, fd form (2>, 2>>, 2>&1, >&N),
         or trailing & is present.
     """
     words = tokenize(line)
     for idx, w in enumerate(words):
-        if w.quote:
-            continue
+        if not is_plain_word(w):
+            continue  # quoted or escaped: a literal argument, never an operator
         t = str(w)
         if (
             t in REDIRECT_OPS
-            or t == ">&2"
+            or BARE_DUP_RE.match(t)
             or FD_REDIRECT_RE.match(t)
             or FD_DUP_RE.match(t)
         ):
@@ -272,6 +276,13 @@ def _split_pipeline(line: str) -> list[str]:
         if is_comment_at(line, i):
             break  # comment: the rest of the line cannot split
         if c == "|":
+            if i + 1 < n and line[i + 1] == "|":
+                # "||" is a conditional connector, not a pipeline split
+                # point (bash binds | tighter than ||): keep it in the
+                # segment text so no empty stage is produced.
+                current.append(PIPE_OR)
+                i += 2
+                continue
             segments.append("".join(current).strip())
             current = []
             i += 1
@@ -290,7 +301,8 @@ def has_conditional(line: str) -> bool:
         line: Input line.
 
     Returns:
-        True if at least one && or || is outside quotes and not backslash-escaped.
+        True if at least one && or || is outside quotes, not backslash-escaped,
+        and not inside a # comment.
     """
     quote: str | None = None
     i = 0
@@ -312,6 +324,8 @@ def has_conditional(line: str) -> bool:
             quote = c
             i += 1
             continue
+        if is_comment_at(line, i):
+            break  # comment: the rest of the line cannot split
         if i + 1 < n and line[i : i + 2] == AND_AND:
             return True
         if i + 1 < n and line[i : i + 2] == PIPE_OR:
@@ -428,6 +442,15 @@ def split_command_list(line: str) -> list[tuple[str, str | None]]:
             i += 2
             continue
         if c == "&":
+            # A "&" written right after a bare ">" is part of an
+            # fd-duplicate redirect (2>&1, >&2) — tokenize keeps it as one
+            # operator word, so it must not end a segment here. (An escaped
+            # "\>" lands in current as a two-char escape pair, so it never
+            # matches this test.)
+            if current and current[-1] == ">":
+                current.append(c)
+                i += 1
+                continue
             result.append(("".join(current).strip(), "&"))
             current = []
             i += 1
@@ -511,8 +534,9 @@ def parse_redirects(line: str) -> tuple[list[Word], list[tuple[str, Word | None]
         (argv, redirects, background). argv words are
         :class:`~pyshell.tokenizer.Word` carrying quote context for later
         expansion; redirects is a list of (op, target) with op in ">", ">>",
-        "<", "<<<", "2>", "2>>", "2>&1", ">&2", "1>&2", or other fd forms;
-        target is None for the duplicate forms.
+        "<", "<<<", "2>", "2>>", "2>&1", a bare ">&N" duplicate ("> &2" is
+        honored; other N are warned and ignored by the executor), "1>&2",
+        or other fd forms; target is None for the duplicate forms.
     """
     words = tokenize(line)
     argv: list[Word] = []
@@ -528,7 +552,7 @@ def parse_redirects(line: str) -> tuple[list[Word], list[tuple[str, Word | None]
                 background = True
                 i += 1
                 continue
-            if t == "2>&1" or t == ">&2":
+            if t == "2>&1" or BARE_DUP_RE.match(t):
                 redirects.append((t, None))
                 i += 1
                 continue

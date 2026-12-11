@@ -8,7 +8,15 @@ import unittest.mock
 from contextlib import redirect_stderr, redirect_stdout
 
 from pyshell.line_reader import IterableKeySource
-from pyshell.shell import Shell, run_script, main, _path_like
+from pyshell.shell import (
+    Shell,
+    run_script,
+    main,
+    _path_like,
+    _ends_with_odd_backslashes,
+    _protect_substitution_output,
+    _SUBST_MAX_DEPTH,
+)
 
 
 class TestHistory(unittest.TestCase):
@@ -898,16 +906,17 @@ class TestOddQuoteLines(unittest.TestCase):
         shell.executor.set_exit_callback(lambda code: None)
         out, code = shell._run_and_capture("echo don't")
         self.assertEqual(code, 0)
-        # The unmatched quote character is stripped by the tokenizer (lenient;
-        # bash errors instead) — the point is that the line RUNS as shell.
-        self.assertEqual(out.strip(), "dont")
+        # The unmatched quote character is kept as part of the argument
+        # (lenient; bash errors instead) — the point is that the line RUNS
+        # as shell and prints don't.
+        self.assertEqual(out.strip(), "don't")
 
     def test_unclosed_double_quote_argument(self):
         shell = Shell()
         shell.executor.set_exit_callback(lambda code: None)
         out, code = shell._run_and_capture('echo "unclosed')
         self.assertEqual(code, 0)
-        self.assertEqual(out.strip(), "unclosed")
+        self.assertEqual(out.strip(), '"unclosed')
 
     def test_line_complete_with_command_quote(self):
         shell = Shell()
@@ -929,7 +938,7 @@ class TestOddQuoteLines(unittest.TestCase):
                 rc = run_script(path)
             self.assertEqual(rc, 0)
             lines = out.getvalue().splitlines()
-            self.assertEqual(lines[0], "dont")
+            self.assertEqual(lines[0], "don't")
             self.assertEqual(lines[1], os.getcwd())
         finally:
             os.unlink(path)
@@ -1566,3 +1575,228 @@ class TestPathLikeRouting(unittest.TestCase):
 
     def test_path_command_is_shell(self):
         self.assertFalse(self.shell._wants_python("./nonexistent_tool_xyz"))
+
+
+class TestBackslashContinuationParity(unittest.TestCase):
+    """A trailing backslash run continues the line only when odd (bash)."""
+
+    def test_odd_run_continues(self):
+        self.assertTrue(_ends_with_odd_backslashes("echo a \\"))
+
+    def test_even_run_is_escaped_backslashes(self):
+        # bash: `echo a \\` is a complete line whose last argument is a
+        # literal backslash — not a continuation.
+        self.assertFalse(_ends_with_odd_backslashes("echo a \\\\"))
+
+    def test_plain_and_empty(self):
+        self.assertFalse(_ends_with_odd_backslashes("echo a"))
+        self.assertFalse(_ends_with_odd_backslashes(""))
+
+
+class TestGluedOperatorDispatch(unittest.TestCase):
+    """A command glued to ; stays a shell command list (bash: `pwd;`)."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+
+    def test_glued_semicolon_is_shell(self):
+        self.assertFalse(self.shell._wants_python("pwd;"))
+        self.assertFalse(self.shell._wants_python("history; pwd"))
+
+    def test_glued_semicolon_runs_as_shell(self):
+        # End to end: `pwd;` runs the shell builtin and returns its output.
+        out = self.shell._eval("pwd;")
+        self.assertEqual(out, os.getcwd())
+
+    def test_command_list_prints_all_but_last(self):
+        # Each executed segment's output prints as it runs; only the last
+        # result is returned for the REPL to print.
+        out = io.StringIO()
+        with redirect_stdout(out):
+            result = self.shell._eval("pwd ; pwd")
+        self.assertEqual(result, os.getcwd())
+        self.assertEqual(out.getvalue().strip(), os.getcwd())
+
+
+class TestConditionalChainResults(unittest.TestCase):
+    """&&/|| chains print every executed segment's output, return the last."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+
+    def test_chain_prints_all_but_last(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            result = self.shell._eval("pwd && pwd")
+        self.assertEqual(result, os.getcwd())
+        self.assertEqual(out.getvalue().strip(), os.getcwd())
+
+    def test_skipped_segment_does_not_print(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            result = self.shell._eval("false && pwd")
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(result, None)
+
+    def test_chain_background_is_not_a_phantom_job(self):
+        # bash backgrounds the whole `a && b &` list; pyshell runs the chain
+        # in the foreground but must not detach a phantom background job.
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.shell._eval("true && echo done &")
+        self.assertIn("done", out.getvalue())
+        self.assertEqual(self.shell.executor._jobs, [])
+
+
+class TestSubshellSupport(unittest.TestCase):
+    """( ... ) subshells honor trailing redirects; piped/backgrounded forms
+    are reported instead of mis-parsed."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+
+    def test_subshell_stdout_redirect(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "out.txt")
+            out = io.StringIO()
+            err = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                self.shell._eval(f"(echo hi) > {target}")
+            with open(target, encoding="utf-8") as f:
+                self.assertEqual(f.read().strip(), "hi")
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(err.getvalue(), "")
+
+    def test_subshell_stderr_redirect_keeps_stdout(self):
+        # bash: `(echo hi) 2> f` — echo writes stdout, so f stays empty and
+        # hi goes to the terminal.
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "err.txt")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.shell._eval(f"(echo hi) 2> {target}")
+            with open(target, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "")
+            self.assertEqual(out.getvalue().strip(), "hi")
+
+    def test_subshell_with_pipe_warns_and_fails(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.shell._eval("(echo hi) | cat")
+        self.assertIn("not supported", err.getvalue())
+        self.assertEqual(self.shell.executor._last_exit_code, 127)
+
+    def test_subshell_background_warns_and_fails(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.shell._eval("(echo hi) &")
+        self.assertIn("not supported", err.getvalue())
+        self.assertEqual(self.shell.executor._last_exit_code, 127)
+
+
+class TestSubstitutionProtection(unittest.TestCase):
+    """Substitution output is re-quoted per word so it cannot re-parse."""
+
+    def test_plain_words_pass_through(self):
+        self.assertEqual(
+            _protect_substitution_output("a b-c/d.txt", False), "a b-c/d.txt"
+        )
+
+    def test_syntax_words_are_quoted_per_word(self):
+        # Only the word with syntax characters is quoted; the others splice
+        # through so field splitting still applies.
+        self.assertEqual(
+            _protect_substitution_output("a ; b", False), "a ';' b"
+        )
+
+    def test_embedded_quote_uses_escape_trick(self):
+        self.assertEqual(
+            _protect_substitution_output("x'y;z", False), "'x'\\''y;z'"
+        )
+
+    def test_in_double_quotes_escapes_only_special_chars(self):
+        self.assertEqual(
+            _protect_substitution_output('a"b\\c$d`e', True),
+            'a\\"b\\\\c\\$d\\`e',
+        )
+
+    def test_semicolon_in_output_does_not_split_commands(self):
+        # Without per-word protection the expanded line would run
+        # `echo x` and `echo y` as two commands.
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        out, rc = shell._run_and_capture("echo $(echo 'x;echo y')")
+        self.assertEqual(out, "x;echo y\n")
+        self.assertEqual(rc, 0)
+
+
+class TestSubstitutionDepthGuard(unittest.TestCase):
+    """Runaway $( nesting stops with a warning instead of echoing syntax."""
+
+    def test_guard_warns_and_leaves_line_unexpanded(self):
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        shell._subst_depth = _SUBST_MAX_DEPTH
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out = shell._expand_command_substitution("$(echo x)")
+        self.assertEqual(out, "$(echo x)")
+        self.assertIn("nested too deeply", err.getvalue())
+
+
+class TestShellHelperRun(unittest.TestCase):
+    """shell.run maps an unknown command to bash's 127 and prints returned
+    builtin output."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+
+    def test_unknown_command_returns_127(self):
+        from pyshell.shell import ShellHelper
+
+        helper = ShellHelper(self.shell)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = helper.run("nosuch_command_xyz")
+        self.assertEqual(code, 127)
+        self.assertIn("command not found: nosuch_command_xyz", err.getvalue())
+
+    def test_builtin_output_is_printed(self):
+        from pyshell.shell import ShellHelper
+
+        helper = ShellHelper(self.shell)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = helper.run("pwd")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue().strip(), os.getcwd())
+
+    def test_repl_survives_exit_in_substitution(self):
+        # bash: `echo a $(exit())` prints a and keeps the shell alive.
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.shell._eval("echo a $(exit())")
+        self.assertIn("a", out.getvalue())
+        self.assertEqual(self.shell._eval("2 + 3"), 5)
+
+
+class TestCompletionFilePathPrefix(unittest.TestCase):
+    """Path completion matches the file part of the word, not the whole
+    word including its directory prefix."""
+
+    def test_completion_matches_file_part(self):
+        shell = Shell()
+        with tempfile.TemporaryDirectory() as d:
+            old = os.getcwd()
+            os.chdir(d)
+            try:
+                os.mkdir("sub")
+                open(os.path.join("sub", "alpha.txt"), "w").close()
+                comps = shell._get_completions("ls sub/al", len("ls sub/al"))
+                self.assertIn("sub/alpha.txt", comps)
+            finally:
+                os.chdir(old)

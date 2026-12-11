@@ -101,3 +101,57 @@ class TestResolveCommandArgv(unittest.TestCase):
         missing = "definitely_not_a_command_xyz"
         self.assertIsNone(command_resolve.lookup_command(missing))
         self.assertNotIn((missing, path_env), command_resolve._lookup_cache)
+
+
+class TestPathQualifiedFixes(unittest.TestCase):
+    """bash parity for path-qualified names and non-executable PATH files."""
+
+    def test_no_py_fallback_for_extensionless_path(self):
+        """bash: ./prog with only ./prog.py present is command not found —
+        the .py suffix is a PATH-search convenience for unqualified names."""
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "prog.py"), "w", encoding="utf-8") as f:
+                f.write("print('ok')\n")
+            rel = os.path.join(".", "prog")
+            cwd = os.getcwd()
+            try:
+                os.chdir(d)
+                self.assertIsNone(resolve_command_argv([rel]))
+            finally:
+                os.chdir(cwd)
+
+    def test_explicit_py_execs_directly(self):
+        """An explicit ./prog.py execs as given: a non-executable file then
+        fails with permission denied (126) like bash instead of being
+        silently re-run through the interpreter."""
+        with tempfile.TemporaryDirectory() as d:
+            script = os.path.join(d, "prog.py")
+            with open(script, "w", encoding="utf-8") as f:
+                f.write("#!/usr/bin/env python3\nprint('ok')\n")
+            os.chmod(script, stat.S_IRWXU)
+            rel = os.path.join(".", "prog.py")
+            cwd = os.getcwd()
+            try:
+                os.chdir(d)
+                self.assertEqual(resolve_command_argv([rel]), [rel])
+                os.chmod(script, stat.S_IRUSR | stat.S_IWUSR)  # drop +x
+                self.assertEqual(resolve_command_argv([rel]), [rel])
+            finally:
+                os.chdir(cwd)
+
+    def test_nonexec_on_path_resolves_to_self(self):
+        """bash: a non-executable file on PATH is permission denied (126),
+        not command not found (127) — resolve to it so exec reports EACCES."""
+        with tempfile.TemporaryDirectory() as bindir:
+            prog = os.path.join(bindir, "prog")
+            with open(prog, "w", encoding="utf-8") as f:
+                f.write("")
+            os.chmod(prog, stat.S_IRUSR)  # readable, not executable
+            resolved = resolve_command_argv(["prog"], path_env=bindir)
+            self.assertEqual(resolved, [prog])
+
+    def test_missing_still_none(self):
+        with tempfile.TemporaryDirectory() as bindir:
+            self.assertIsNone(
+                resolve_command_argv(["definitely_missing_xyz"], path_env=bindir)
+            )

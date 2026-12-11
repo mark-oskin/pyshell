@@ -51,6 +51,19 @@ BUILTIN_NAMES = frozenset({
 _SHELL_MANAGED_NAMESPACE = frozenset({"last_exit_code", "sys", "shell"})
 
 
+def _exit_from_returncode(code: int | None) -> int:
+    """Normalize a subprocess returncode into a shell exit code.
+
+    None means "still running" (shouldn't reach here); a negative returncode
+    means the process died of signal N — bash reports that as 128 + N.
+    """
+    if code is None:
+        return 0
+    if code < 0:
+        return 128 - code
+    return code
+
+
 class Executor:
     """Evaluates Python-like code and runs shell commands.
 
@@ -279,12 +292,24 @@ class Executor:
             self._set_exit_code(1)
             raise
 
-    def _run_python_pipeline_stage(self, source: str, stdin_text: str | None) -> str:
+    def _run_python_pipeline_stage(
+        self,
+        source: str,
+        stdin_text: str | None,
+        stdin_file: Any = None,
+    ) -> str:
         """Run a Python pipeline stage; return captured stdout for the next stage.
 
         A reader thread drains the output pipe while the stage runs, so large
         output cannot deadlock; the thread owns and closes the read end on
-        every path (including SystemExit and stage errors).
+        every path (including SystemExit and stage errors). An explicit
+        ``<`` redirect (``stdin_file``, from _apply_redirects) beats piped
+        ``stdin_text``, as in bash; the caller owns stdin_file and closes it.
+
+        Args:
+            source: Python source for the stage.
+            stdin_text: Piped input from the previous stage, or None.
+            stdin_file: Open text-mode stream for a ``<`` redirect, or None.
         """
         enc = getattr(sys.stdout, "encoding", None) or "utf-8"
         rfd, wfd = os.pipe()
@@ -303,7 +328,13 @@ class Executor:
 
         reader = threading.Thread(target=drain, daemon=True)
         reader.start()
-        if stdin_text is not None:
+        if stdin_file is not None:
+            # An explicit `<` beats piped input (bash wires the stage's stdin
+            # to the redirect target). _apply_redirects opens text-mode
+            # streams, so the assignment is direct; the caller owns the file
+            # (it closes stdin_file), so new_stdin stays None here.
+            sys.stdin = stdin_file
+        elif stdin_text is not None:
             new_stdin = io.TextIOWrapper(
                 io.BytesIO(stdin_text.encode(enc)), encoding=enc
             )
@@ -312,7 +343,17 @@ class Executor:
         failed = False
         try:
             try:
-                self.run_python(source, source)
+                result = self.run_python(source, source)
+                if isinstance(result, str) and result:
+                    # A string value IS pipe data: pass it through verbatim
+                    # (no added newline) so `sys.stdin.read() < f | wc -c`
+                    # counts the file exactly.
+                    out_buf.write(result)
+                elif result is not None and result != "":
+                    # Other values (numbers, objects) get the REPL's echo
+                    # treatment: `x | cat` must carry them into the pipe
+                    # instead of dropping them on the floor.
+                    print(result)
             except SystemExit as e:
                 # bash: `exit` inside a pipeline stage ends the stage (it
                 # runs in a subshell), not the whole shell. Keep whatever
@@ -352,6 +393,10 @@ class Executor:
             Output string for some builtins (e.g. pwd, dirs) when there is
             no stdout redirect; None otherwise.
         """
+        # Python's stdout is block-buffered when it is a pipe or file while
+        # subprocesses write to the fd directly — flush first so output order
+        # matches the order of the lines (bash order).
+        sys.stdout.flush()
         redirects = redirects or []
         if not argv:
             # A bare redirect with no command still applies (bash: `> f`
@@ -380,7 +425,10 @@ class Executor:
 
         if os.name == "nt" and name in ("cat", "echo"):
             try:
-                out = run_cat(argv) if name == "cat" else run_echo(argv)
+                if name == "cat":
+                    out, rc = run_cat(argv)
+                else:
+                    out, rc = run_echo(argv), 0
             except OSError as e:
                 print(f"pyshell: {name}: {e}", file=sys.stderr)
                 self._set_exit_code(1)
@@ -395,7 +443,7 @@ class Executor:
                 if stdout_f is not None and stdout_f != sys.stdout:
                     stdout_f.write(out)
                 else:
-                    self._set_exit_code(0)
+                    self._set_exit_code(rc)
                     return out
             finally:
                 if stdout_f is not None and stdout_f != sys.stdout:
@@ -404,11 +452,11 @@ class Executor:
                     stderr_f.close()
                 if stdin_f is not None and stdin_f != sys.stdin:
                     stdin_f.close()
-            self._set_exit_code(0)
+            self._set_exit_code(rc)
             return None
         if os.name == "nt" and name in ("ls", "dir"):
             try:
-                out = run_ls_dir(argv)
+                out, rc = run_ls_dir(argv)
             except OSError as e:
                 print(f"pyshell: {name}: {e}", file=sys.stderr)
                 self._set_exit_code(1)
@@ -425,7 +473,7 @@ class Executor:
                     if not out.endswith("\n"):
                         stdout_f.write("\n")
                 else:
-                    self._set_exit_code(0)
+                    self._set_exit_code(rc)
                     return out
             finally:
                 if stdout_f is not None and stdout_f != sys.stdout:
@@ -434,16 +482,28 @@ class Executor:
                     stderr_f.close()
                 if stdin_f is not None and stdin_f != sys.stdin:
                     stdin_f.close()
-            self._set_exit_code(0)
+            self._set_exit_code(rc)
             return None
         # Windows ls/dir/cat/echo builtins wire their own redirects inline
         # (above); every other builtin runs through redirect-aware dispatch,
         # so its output honors the command's redirects (bash: `pwd > f`
         # writes f). `history` without a history callback falls through to
-        # external resolution (there is nothing to list).
+        # external resolution (there is nothing to list), and `env` with
+        # operands falls through to the external env (bash: `env FOO=1 cmd`
+        # runs cmd — the builtin only handles bare `env`).
         if (name in BUILTIN_NAMES or name == ".") and not (
             name == "history" and self._history_callback is None
-        ):
+        ) and not (name == "env" and args):
+            if background:
+                # bash runs a backgrounded builtin in a forked subshell:
+                # `exit &` ends only that subshell, never this shell. We run
+                # the builtin synchronously (no fork); contain SystemExit so
+                # the shell survives and $? stays 0 (the launch "succeeded").
+                try:
+                    return self._run_builtin_with_redirects(name, argv, args, redirects)
+                except SystemExit:
+                    self._set_exit_code(0)
+                    return None
             return self._run_builtin_with_redirects(name, argv, args, redirects)
         argv = resolve_command_argv(argv)
         if argv is None:
@@ -538,7 +598,7 @@ class Executor:
                     sys.stdout.write(proc.stdout)
                 if use_pipe_stderr and proc.stderr:
                     sys.stderr.write(proc.stderr)
-                self._set_exit_code(proc.returncode if proc.returncode is not None else 0)
+                self._set_exit_code(_exit_from_returncode(proc.returncode))
             except KeyboardInterrupt:
                 self._set_exit_code(130)
                 raise
@@ -809,6 +869,32 @@ class Executor:
         print(f"pyshell: command not found: {name}", file=sys.stderr)
         return None
 
+    def _stage_is_builtin(self, argv: list[str], env: dict) -> bool:
+        """True if a pipeline stage needs in-process builtin execution.
+
+        Mirrors run_command's builtin gate: quote-aware expansion (once),
+        BUILTIN_NAMES or ".", `history` without a history callback and `env`
+        with operands falling through to external resolution. `true`/`false`
+        are excluded — _run_pipeline_background handles them as no-op stages
+        inline.
+
+        Args:
+            argv: The stage's raw argv (entries may be tokenizer Words).
+            env: The current namespace (for expansion).
+
+        Returns:
+            True when the stage must run in-process rather than as a process.
+        """
+        expanded = expand_command_argv(list(argv), env)
+        if not expanded:
+            return False
+        name = expanded[0]
+        if name in ("true", "false"):
+            return False
+        return (name in BUILTIN_NAMES or name == ".") and not (
+            name == "history" and self._history_callback is None
+        ) and not (name == "env" and len(expanded) > 1)
+
     def run_pipeline(
         self,
         segments: list[list[str]],
@@ -827,7 +913,8 @@ class Executor:
         to the next stage — and ``exit`` in a stage ends the stage, not the
         shell (bash subshell semantics). Background: an all-external pipeline
         runs as one job holding every stage process; pipelines containing
-        Python stages run in the foreground with a warning (no job-control
+        Python stages — or builtin stages other than ``true``/``false``
+        no-ops — run in the foreground with a warning (no job-control
         handoff for them).
 
         Args:
@@ -847,6 +934,9 @@ class Executor:
         Returns:
             Last command output or None.
         """
+        # Flush before any stage subprocess writes to the fd (see
+        # run_command) so Python output and command output stay in order.
+        sys.stdout.flush()
         redirects = redirects or []
         if not segments:
             self._set_exit_code(0)
@@ -866,6 +956,17 @@ class Executor:
             if has_python_stage:
                 print(
                     "pyshell: warning: background pipelines with Python stages run in the foreground",
+                    file=sys.stderr,
+                )
+            elif any(self._stage_is_builtin(seg, env) for seg in segments):
+                # Builtin stages need in-process execution; the background
+                # path spawns processes and would mis-resolve them (127, or
+                # an unrelated external program that happens to share the
+                # name — /bin/pwd on macOS). Run in the foreground with a
+                # warning, like Python stages. true/false are no-ops the
+                # background path handles inline, so they don't count.
+                print(
+                    "pyshell: warning: background pipelines with builtin stages run in the foreground",
                     file=sys.stderr,
                 )
             else:
@@ -902,7 +1003,9 @@ class Executor:
                     )
                 if is_python_stage:
                     last_stdout = self._run_python_pipeline_stage(
-                        seg_text, last_stdout if i > 0 else None
+                        seg_text,
+                        last_stdout if i > 0 else None,
+                        stdin_f,
                     )
                     last_code = self._last_exit_code
                     if stdout_f is not None:
@@ -936,22 +1039,22 @@ class Executor:
                     try:
                         if name == "cat":
                             if len(argv) > 1:
-                                out = run_cat(argv)  # explicit file args
+                                out, rc = run_cat(argv)  # explicit file args
                             elif last_stdout is not None:
-                                out = last_stdout  # piped input, not sys.stdin
+                                out, rc = last_stdout, 0  # piped input, not sys.stdin
                             else:
-                                out = ""  # no prior stage: nothing to read
+                                out, rc = "", 0  # no prior stage: nothing to read
                         elif name == "echo":
-                            out = run_echo(argv)
+                            out, rc = run_echo(argv), 0
                         else:
-                            out = run_ls_dir(argv)
+                            out, rc = run_ls_dir(argv)
                     except OSError as e:
                         print(f"pyshell: {name}: {e}", file=sys.stderr)
                         last_stdout = ""
                         last_code = 1
                         continue
                     last_stdout = out
-                    last_code = 0
+                    last_code = rc
                     continue
                 if name in BUILTIN_NAMES or name == ".":
                     # Shell builtins run as pipeline stages too: bash runs
@@ -1076,7 +1179,7 @@ class Executor:
                         out_target.write(last_stdout)
                         if hasattr(out_target, "flush"):
                             out_target.flush()
-                    last_code = proc.returncode if proc.returncode is not None else 0
+                    last_code = _exit_from_returncode(proc.returncode)
                 except FileNotFoundError:
                     last_code = 127
                     self._set_exit_code(127)
@@ -1560,7 +1663,7 @@ def _run_foreground_with_job_control(
         if old_sigttou is not None:
             signal.signal(signal.SIGTTOU, old_sigttou)
         proc.wait()
-        set_exit_code(proc.returncode if proc.returncode is not None else 0)
+        set_exit_code(_exit_from_returncode(proc.returncode))
         return (True, next_job_id)
     if old_sigttou is not None:
         signal.signal(signal.SIGTTOU, old_sigttou)
@@ -1672,7 +1775,7 @@ def _run_builtin_fg(jobs: list, set_exit_code: Any, job_spec: str | None = None)
                 if old_sigttou is not None:
                     signal.signal(signal.SIGTTOU, old_sigttou)
                 proc.wait()
-                set_exit_code(proc.returncode if proc.returncode is not None else 0)
+                set_exit_code(_exit_from_returncode(proc.returncode))
                 return
         finally:
             if old_sigttou is not None:
@@ -1731,7 +1834,7 @@ def _run_builtin_fg(jobs: list, set_exit_code: Any, job_spec: str | None = None)
     for p in procs:
         try:
             p.wait()
-            set_exit_code(p.returncode if p.returncode is not None else 0)
+            set_exit_code(_exit_from_returncode(p.returncode))
         except Exception:
             pass
 

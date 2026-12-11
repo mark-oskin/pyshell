@@ -5,6 +5,7 @@ import unittest
 from pyshell.tokenizer import (
     Word,
     has_top_level_shell_op,
+    is_comment_at,
     tokenize,
 )
 
@@ -131,3 +132,101 @@ class TestHasTopLevelShellOp(unittest.TestCase):
 
     def test_bitwise_and_not_detected(self):
         self.assertFalse(has_top_level_shell_op("m = a & b"))
+
+
+class TestFdPrefixBareness(unittest.TestCase):
+    """Only bare digits form an fd prefix; quoted/escaped digits are arguments."""
+
+    def test_bare_digits_are_fd_prefix(self):
+        words = [str(w) for w in tokenize("echo 2>err")]
+        self.assertEqual(words, ["echo", "2>", "err"])
+
+    def test_quoted_digits_are_argument(self):
+        """bash: `echo "2">f` writes 2 to f — "2" is an argument, >f a redirect."""
+        words = tokenize('echo "2">out')
+        self.assertEqual([str(w) for w in words], ["echo", "2", ">", "out"])
+        self.assertEqual(words[1].quote, '"')
+
+    def test_escaped_digits_are_argument(self):
+        words = tokenize("echo \\2>out")
+        self.assertEqual([str(w) for w in words], ["echo", "2", ">", "out"])
+        self.assertIn("l", words[1].esc)
+
+    def test_quoted_digits_with_dup_op(self):
+        """`echo "2">&1` keeps "2" as an argument; the dup is the operator."""
+        words = [str(w) for w in tokenize('echo "2">&1')]
+        self.assertEqual(words, ["echo", "2", ">&1"])
+
+
+class TestHashAfterQuotedWord(unittest.TestCase):
+    """# is a comment only at word start — an empty quoted word still starts one."""
+
+    def test_empty_double_quoted_word_then_hash(self):
+        """bash: `echo ""#x` passes the literal #x."""
+        self.assertEqual([str(w) for w in tokenize('echo ""#x')], ["echo", "#x"])
+
+    def test_empty_single_quoted_word_then_hash(self):
+        self.assertEqual([str(w) for w in tokenize("echo ''#x")], ["echo", "#x"])
+
+    def test_space_then_hash_is_comment(self):
+        self.assertEqual([str(w) for w in tokenize("echo a # x")], ["echo", "a"])
+
+    def test_line_start_hash_is_comment(self):
+        self.assertEqual(tokenize("# comment"), [])
+
+
+class TestUnclosedQuote(unittest.TestCase):
+    """An unclosed quote at end of input keeps the quote character (bash errors)."""
+
+    def test_apostrophe_kept(self):
+        words = tokenize("echo don't")
+        self.assertEqual([str(w) for w in words], ["echo", "don't"])
+        self.assertEqual(words[1].quote, "'")
+
+    def test_unclosed_double_quote_kept(self):
+        words = tokenize('echo "abc')
+        self.assertEqual([str(w) for w in words], ["echo", '"abc'])
+
+    def test_closed_quotes_still_stripped(self):
+        self.assertEqual([str(w) for w in tokenize("echo 'a b'")], ["echo", "a b"])
+
+    def test_unclosed_quote_after_closed_one(self):
+        words = tokenize("""echo 'a'"b""")
+        # 'a' closes; the trailing " is unclosed and kept in place.
+        self.assertEqual([str(w) for w in words], ["echo", 'a"b'])
+
+
+class TestIsCommentAtNewline(unittest.TestCase):
+    """A newline ends the previous line, so '#' after one starts a comment."""
+
+    def test_hash_after_newline(self):
+        self.assertTrue(is_comment_at("a\n#b", 2))
+
+    def test_hash_after_newline_with_space(self):
+        self.assertTrue(is_comment_at("a\n  #b", 4))
+
+    def test_inline_hash_still_literal_context(self):
+        # '#' directly after a word character is not a comment start.
+        self.assertFalse(is_comment_at("a#b", 1))
+
+
+class TestEmptyQuotedWord(unittest.TestCase):
+    """bash passes empty quoted words through as real arguments
+    (`set -- ""; echo $#` → 1); they must not be dropped."""
+
+    def test_empty_double_quote_kept(self):
+        self.assertEqual([str(w) for w in tokenize('echo ""')], ["echo", ""])
+
+    def test_empty_single_quote_kept(self):
+        self.assertEqual([str(w) for w in tokenize("''")], [""])
+
+    def test_empty_between_args(self):
+        self.assertEqual(
+            [str(w) for w in tokenize('echo "" x')], ["echo", "", "x"]
+        )
+
+    def test_whitespace_only_quoted_kept(self):
+        self.assertEqual([str(w) for w in tokenize('cd "  "')], ["cd", "  "])
+
+    def test_bare_whitespace_is_not_a_word(self):
+        self.assertEqual(tokenize("   "), [])

@@ -11,8 +11,8 @@ import unittest
 import unittest.mock
 from contextlib import redirect_stderr, redirect_stdout
 
-from pyshell.executor import Executor, _job_control_available
-from pyshell.builtins import run_builtin_command, run_ls_dir
+from pyshell.executor import Executor, _job_control_available, _exit_from_returncode
+from pyshell.builtins import run_builtin_command, run_ls_dir, run_cat
 
 
 class TestRunPython(unittest.TestCase):
@@ -129,8 +129,9 @@ class TestRunBuiltinCommand(unittest.TestCase):
                 with open(os.path.join(dir_with_space, "file.txt"), "w") as f:
                     f.write("x")
                 # Simulate argv when user types "ls My Folder" (no quotes) -> two tokens
-                out = run_ls_dir(["ls", "My", "Folder"])
+                out, rc = run_ls_dir(["ls", "My", "Folder"])
                 self.assertIn("file.txt", out)
+                self.assertEqual(rc, 0)
                 self.assertNotIn("No such file", out)
             finally:
                 os.chdir(start)
@@ -288,7 +289,10 @@ class TestRunPipeline(unittest.TestCase):
                     [["cat", "README.md"], ["for", "f", "in", "sys.stdin:"]],
                     segment_sources=["cat README.md", "for f in sys.stdin:"],
                 )
-                mock_py.assert_called_once_with("for f in sys.stdin:", "hello\n")
+                # Third arg: the stage's `<` redirect stdin file (None here).
+                mock_py.assert_called_once_with(
+                    "for f in sys.stdin:", "hello\n", None
+                )
 
     def test_pipeline_python_last_stage_prints_stdout(self):
         ex = Executor()
@@ -444,6 +448,32 @@ class TestBackgroundJobs(unittest.TestCase):
         ex._jobs[0]["procs"][0].wait(timeout=2)
         self.assertIn(ex._last_exit_code, (0, 1))
         ex._jobs.clear()
+
+    def test_background_exit_does_not_kill_shell(self):
+        """`exit &` ends only the backgrounded subshell (bash), not this one.
+
+        Regression: the builtin gate ignored `background`, so SystemExit
+        propagated out of run_command and ended the whole shell/script.
+        """
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        # Must not raise SystemExit...
+        ex.run_command(["exit"], background=True)
+        # ...and $? stays 0 (the launch "succeeded", like bash's fork).
+        self.assertEqual(ex._last_exit_code, 0)
+        ex.run_command(["exit", "3"], background=True)
+        self.assertEqual(ex._last_exit_code, 0)
+        # The shell still works afterwards.
+        ex.run_command(["true"])
+        self.assertEqual(ex._last_exit_code, 0)
+
+    def test_foreground_exit_still_raises(self):
+        """Containment is scoped to background: a plain `exit` still exits."""
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        with self.assertRaises(SystemExit) as cm:
+            ex.run_command(["exit", "2"])
+        self.assertEqual(cm.exception.code, 2)
 
 
 class TestJobControlSuspend(unittest.TestCase):
@@ -699,16 +729,60 @@ class TestBackgroundPipeline(unittest.TestCase):
         self.assertEqual(ex._jobs, [])
         self.assertEqual(ex._last_exit_code, 0)
 
+    def test_builtin_stage_background_warns_and_runs_foreground(self):
+        """A builtin stage can't run as a background process: the spawn path
+        would mis-resolve it (127, or an unrelated external program sharing
+        the name — /bin/pwd on macOS). It warns and runs in the foreground
+        like Python stages, output still feeding the next stage.
+
+        Regression: `pwd | cat &` silently used /bin/pwd on macOS and would
+        127 for builtins with no external namesake (`dirs | cat &`).
+        """
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        err = io.StringIO()
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            ex.run_pipeline(
+                [["pwd"], ["cat"]],
+                background=True,
+                segment_sources=["pwd", "cat"],
+            )
+        self.assertIn("builtin stages", err.getvalue())
+        self.assertEqual(ex._jobs, [])
+        self.assertEqual(ex._last_exit_code, 0)
+        # The builtin's output still reached the next stage.
+        self.assertIn(os.getcwd(), out.getvalue())
+
+    def test_true_false_stages_still_run_in_background(self):
+        """true/false no-op stages do NOT force the foreground: the spawn
+        path handles them inline."""
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            ex.run_pipeline(
+                [["true"], [sys.executable, "-c", "import sys; sys.stdin.read()"]],
+                background=True,
+            )
+        self.assertNotIn("warning", err.getvalue().lower())
+        self.assertEqual(len(ex._jobs), 1)
+        for p in ex._jobs[0]["procs"]:
+            p.wait(timeout=5)
+        ex._jobs.clear()
+
 
 class TestLsFlags(unittest.TestCase):
     """ls long options are matched as whole words, not per-character."""
 
     def test_help_returns_usage(self):
-        out = run_ls_dir(["ls", "--help"])
+        out, rc = run_ls_dir(["ls", "--help"])
         self.assertIn("Usage:", out)
         self.assertIn("--all", out)
+        self.assertEqual(rc, 0)
 
-    def test_unknown_long_option_warns_and_lists(self):
+    def test_unknown_long_option_warns_without_listing(self):
+        """bash: an unrecognized option prints error + usage and lists nothing."""
         from contextlib import redirect_stderr
 
         with tempfile.TemporaryDirectory() as d:
@@ -718,9 +792,48 @@ class TestLsFlags(unittest.TestCase):
                 os.chdir(d)
                 err = io.StringIO()
                 with redirect_stderr(err):
-                    out = run_ls_dir(["ls", "--bogus"])
+                    out, rc = run_ls_dir(["ls", "--bogus"])
                 self.assertIn("unrecognized option", err.getvalue())
+                self.assertIn("Usage:", err.getvalue())
+                self.assertNotIn("f.txt", out)
+                self.assertEqual(out, "")
+                self.assertEqual(rc, 1)
+            finally:
+                os.chdir(start)
+
+    def test_missing_file_reports_on_stderr_and_fails(self):
+        """bash: ls lists what it can, reports misses on stderr, exits 1."""
+        from contextlib import redirect_stderr
+
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "f.txt"), "w").close()
+            start = os.getcwd()
+            try:
+                os.chdir(d)
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    out, rc = run_ls_dir(["ls", "f.txt", "nope"])
                 self.assertIn("f.txt", out)
+                self.assertIn("No such file or directory", err.getvalue())
+                self.assertNotIn("ls: nope", out)
+                self.assertEqual(rc, 1)
+            finally:
+                os.chdir(start)
+
+    def test_entries_sorted_interleaved_not_dirs_first(self):
+        """bash ls sorts all entries interleaved by name; no dirs-first grouping."""
+        with tempfile.TemporaryDirectory() as d:
+            os.mkdir(os.path.join(d, "zdir"))
+            open(os.path.join(d, "afile"), "w").close()
+            open(os.path.join(d, "zfile"), "w").close()
+            start = os.getcwd()
+            try:
+                os.chdir(d)
+                out, rc = run_ls_dir(["ls", "-1"])
+                self.assertEqual(rc, 0)
+                # Interleaved: afile < zdir < zfile. (Dirs-first grouping
+                # would put zdir ahead of afile.)
+                self.assertEqual(out.splitlines(), ["afile", "zdir", "zfile"])
             finally:
                 os.chdir(start)
 
@@ -730,7 +843,7 @@ class TestLsFlags(unittest.TestCase):
             start = os.getcwd()
             try:
                 os.chdir(d)
-                out = run_ls_dir(["ls", "--all"])
+                out, _rc = run_ls_dir(["ls", "--all"])
                 self.assertIn("f.txt", out)
                 for line in out.splitlines():
                     self.assertFalse(
@@ -746,9 +859,9 @@ class TestLsFlags(unittest.TestCase):
             start = os.getcwd()
             try:
                 os.chdir(d)
-                out = run_ls_dir(["ls", "-a"])
+                out, _rc = run_ls_dir(["ls", "-a"])
                 self.assertIn("f.txt", out)
-                out = run_ls_dir(["ls", "-la"])
+                out, _rc = run_ls_dir(["ls", "-la"])
                 self.assertTrue(out.splitlines()[0].startswith("- "), out)
             finally:
                 os.chdir(start)
@@ -1246,3 +1359,196 @@ class TestWaitpidStatusSync(unittest.TestCase):
             except (ProcessLookupError, OSError):
                 pass
             proc.wait(timeout=10)
+
+
+class TestExitFromReturncode(unittest.TestCase):
+    """Negative returncodes (signal death) normalize to bash's 128+N."""
+
+    def test_normal_codes_pass_through(self):
+        self.assertEqual(_exit_from_returncode(0), 0)
+        self.assertEqual(_exit_from_returncode(2), 2)
+
+    def test_none_is_zero(self):
+        self.assertEqual(_exit_from_returncode(None), 0)
+
+    def test_signal_becomes_128_plus_signum(self):
+        self.assertEqual(_exit_from_returncode(-signal.SIGTERM), 143)
+        self.assertEqual(_exit_from_returncode(-signal.SIGKILL), 137)
+
+
+class TestRunCatBuiltin(unittest.TestCase):
+    """run_cat returns (contents, exit code); errors go to stderr with a
+    plain strerror, not an errno repr."""
+
+    def test_success(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "f.txt")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("hello\n")
+            out, rc = run_cat(["cat", p])
+            self.assertEqual(out, "hello\n")
+            self.assertEqual(rc, 0)
+
+    def test_missing_file_fails(self):
+        missing = os.path.join(tempfile.gettempdir(), "no_such_file_xyz_q.txt")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out, rc = run_cat(["cat", missing])
+        self.assertEqual(out, "")
+        self.assertEqual(rc, 1)
+        self.assertIn("No such file or directory", err.getvalue())
+        self.assertNotIn("[Errno", err.getvalue())
+
+    def test_missing_file_still_concatenates_good_ones(self):
+        with tempfile.TemporaryDirectory() as d:
+            good = os.path.join(d, "g.txt")
+            with open(good, "w", encoding="utf-8") as f:
+                f.write("ok\n")
+            missing = os.path.join(d, "m.txt")
+            err = io.StringIO()
+            with redirect_stderr(err):
+                out, rc = run_cat(["cat", good, missing])
+            self.assertEqual(out, "ok\n")
+            self.assertEqual(rc, 1)
+
+
+class TestBuiltinShellFixes(unittest.TestCase):
+    """cd semantics, env operands, help exit code — bash parity."""
+
+    def test_cd_empty_string_is_noop(self):
+        # bash: `cd ""` stays put with rc 0 (no home jump).
+        start = os.getcwd()
+        result = run_builtin_command("cd", [""])
+        self.assertEqual(result, "")
+        self.assertEqual(os.getcwd(), start)
+
+    def test_cd_whitespace_only_raises(self):
+        # bash: `cd "  "` is a bad path — error, not home.
+        start = os.getcwd()
+        err = io.StringIO()
+        with redirect_stderr(err):
+            with self.assertRaises(FileNotFoundError):
+                run_builtin_command("cd", ["  "])
+        self.assertEqual(os.getcwd(), start)
+
+    def test_cd_missing_dir_has_no_home_fallback(self):
+        # Old pyshell silently cd'd into ~/target when ./target did not
+        # exist; bash errors instead.
+        home = tempfile.mkdtemp()
+        work = tempfile.mkdtemp()
+        target = os.path.join(home, "target")
+        os.mkdir(target)
+        old_home = os.environ.get("HOME")
+        old_cwd = os.getcwd()
+        try:
+            os.environ["HOME"] = home
+            os.chdir(work)
+            with self.assertRaises(FileNotFoundError):
+                run_builtin_command("cd", ["target"])
+            # Compare resolved paths: macOS temp dirs are behind /var →
+            # /private/var symlinks and getcwd() returns the real path.
+            self.assertEqual(
+                os.path.realpath(os.getcwd()), os.path.realpath(work)
+            )
+        finally:
+            os.chdir(old_cwd)
+            if old_home is not None:
+                os.environ["HOME"] = old_home
+            else:
+                os.environ.pop("HOME", None)
+            for p in (target, home, work):
+                os.rmdir(p)
+
+    def test_help_unknown_topic_returns_1(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            result = run_builtin_command("help", ["nosuchtopic_xyz"])
+        self.assertEqual(result, 1)
+        self.assertIn("nosuchtopic_xyz", err.getvalue())
+
+    def test_env_with_operands_runs_external_command(self):
+        # bash: `env FOO=1 echo hi` runs echo hi; the builtin is bare-env only.
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            ex.run_command(["env", "FOO=1", "echo", "hi"])
+        self.assertIn("hi", out.getvalue())
+        self.assertEqual(ex._last_exit_code, 0)
+
+    def test_env_bare_still_builtin(self):
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            ex.run_command(["env"])
+        self.assertIn("=", out.getvalue())
+
+    def test_signal_exit_code_is_128_plus_signum(self):
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        code_py = "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"
+        with unittest.mock.patch(
+            "pyshell.executor._job_control_available", lambda: False
+        ):
+            ex.run_command([sys.executable, "-c", code_py])
+        self.assertEqual(ex._last_exit_code, 143)
+
+
+class TestPythonPipelineStageFixes(unittest.TestCase):
+    """A stage's value reaches the next stage; `<` redirects wire stdin."""
+
+    def _stage(self, source, stdin_text=None, stdin_file=None):
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        return ex._run_python_pipeline_stage(source, stdin_text, stdin_file)
+
+    def test_expression_value_is_stage_output(self):
+        # Old code dropped the run_python result: `x | cat` lost the value.
+        self.assertEqual(self._stage("2 + 2"), "4\n")
+
+    def test_statement_stage_captures_printed_output(self):
+        self.assertEqual(self._stage("print('hi')"), "hi\n")
+
+    def test_string_value_is_verbatim_data(self):
+        # No added newline: the value IS pipe data.
+        self.assertEqual(self._stage("sys.stdin.read()", "abc\n"), "abc\n")
+
+    def test_redirect_file_beats_piped_input(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "in.txt")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("from-file\n")
+            f = open(p, "r", encoding="utf-8")
+            try:
+                self.assertEqual(
+                    self._stage("sys.stdin.read()", "piped\n", f), "from-file\n"
+                )
+            finally:
+                f.close()
+
+
+class TestStdoutFlushOrdering(unittest.TestCase):
+    """run_command flushes pending Python output before spawning a child,
+    so piped output keeps source order."""
+
+    def test_python_output_precedes_child_output(self):
+        rfd, wfd = os.pipe()
+        w = os.fdopen(wfd, "w", encoding="utf-8")
+        old = sys.stdout
+        sys.stdout = w
+        try:
+            print("parent")  # buffered — not yet in the pipe
+            ex = Executor()
+            ex.set_exit_callback(lambda code: None)
+            with unittest.mock.patch(
+                "pyshell.executor._job_control_available", lambda: False
+            ):
+                ex.run_command([sys.executable, "-c", "print('child')"])
+            w.flush()
+        finally:
+            sys.stdout = old
+            w.close()
+        with os.fdopen(rfd, "r", encoding="utf-8") as r:
+            data = r.read()
+        self.assertEqual(data.splitlines(), ["parent", "child"])

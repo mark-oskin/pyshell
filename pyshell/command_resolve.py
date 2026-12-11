@@ -31,16 +31,19 @@ def path_lookup_names(name: str) -> list[str]:
 
 
 def _path_file_candidates(name: str) -> list[str]:
-    """Return filesystem paths to try for a path-qualified command."""
+    """Return filesystem paths to try for a path-qualified command.
+
+    bash tries the literal path only: ``./prog`` does NOT fall back to
+    ``./prog.py`` (that pair is a PATH-search convenience for unqualified
+    names). The trailing-dot form (``prog.``) is pyshell's own shorthand
+    for ``prog.py`` and keeps its synthesized candidate.
+    """
     if name.endswith(".") and not name.endswith(".."):
         base = name[:-1]
         if base:
             return [base + ".py", base]
         return [name]
     candidates = [name]
-    root, ext = os.path.splitext(name)
-    if not ext:
-        candidates.append(name + ".py")
     if os.name == "nt":
         candidates.append(name + ".exe")
     return candidates
@@ -77,13 +80,27 @@ def _resolve_on_path(name: str, path_env: str) -> list[str] | None:
         found = _find_py_on_path(lookup, path_env)
         if found is not None:
             return _argv_for_script(found)
+    # bash: a file found on PATH that is not executable yields "permission
+    # denied" (126), not "command not found" (127). which() skipped it for
+    # lacking +x; return it anyway so the exec raises PermissionError.
+    for d in path_env.split(os.pathsep):
+        if not d:
+            continue
+        candidate = os.path.join(d, name)
+        if os.path.isfile(candidate):
+            return [candidate]
     return None
 
 
 def _resolve_path_qualified(name: str) -> list[str] | None:
     for path in _path_file_candidates(name):
         if os.path.isfile(path):
-            if path.endswith(".py"):
+            # Only a synthesized trailing-dot candidate (`prog.` → `prog.py`)
+            # may run via the interpreter when not executable. An explicit
+            # `./prog.py` is exec'd directly, so a non-executable file fails
+            # with permission denied (126) like bash instead of silently
+            # running through Python.
+            if path.endswith(".py") and path != name:
                 return _argv_for_script(path)
             return [path]
     return None
@@ -98,7 +115,11 @@ def resolve_command_argv(
 
     Unqualified names use PATH (``program`` then ``program.py``). A trailing
     dot (``program.``) resolves to ``program.py``. Non-executable ``.py``
-    scripts on PATH run via ``sys.executable``.
+    scripts on PATH run via ``sys.executable``; other non-executable files
+    on PATH resolve to themselves so the exec reports permission denied
+    (126), like bash. Path-qualified names (``./prog``) try the literal
+    path only — they never fall back to ``./prog.py``, and an explicit
+    ``./prog.py`` execs directly (non-executable → permission denied).
 
     Args:
         argv: Command vector ``[name, arg1, ...]``.

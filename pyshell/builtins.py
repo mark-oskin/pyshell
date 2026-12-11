@@ -190,16 +190,19 @@ def run_mkdir(argv: list[str]) -> bool:
     return ok
 
 
-def run_cat(argv: list[str]) -> str:
+def run_cat(argv: list[str]) -> tuple[str, int]:
     """Print file contents (Windows builtin when cat not on PATH).
 
     Args:
         argv: [ "cat", path, ... ]. path "-" means stdin.
 
     Returns:
-        Concatenated file contents as a string.
+        (Concatenated file contents, exit code). Exit code is 1 when any
+        file could not be read (bash: cat exits 1 on a read error); error
+        messages go to stderr, contents to the returned string.
     """
     lines: list[str] = []
+    failed = False
     for path in argv[1:] or ["-"]:
         if path == "-":
             lines.append(sys.stdin.read())
@@ -209,10 +212,14 @@ def run_cat(argv: list[str]) -> str:
             with open(path, encoding="utf-8") as f:
                 lines.append(f.read())
         except OSError as e:
-            print(f"cat: {path}: {e}", file=sys.stderr)
+            # Plain strerror, not the errno repr (bash: "cat: x: No such file...").
+            detail = e.strerror if e.strerror else str(e)
+            print(f"cat: {path}: {detail}", file=sys.stderr)
+            failed = True
         except Exception as e:
             print(f"cat: {path}: {e}", file=sys.stderr)
-    return "".join(lines)
+            failed = True
+    return "".join(lines), 1 if failed else 0
 
 
 def run_echo(argv: list[str]) -> str:
@@ -283,14 +290,24 @@ def _ls_fallback_via_cmd(
     return True
 
 
-def run_ls_dir(argv: list[str]) -> str:
+_LS_USAGE = (
+    "Usage: ls [path...] [-l] [-a] [-1] [--all]\n"
+    "  -l long format, -a include dotfiles, -1 one entry per line."
+)
+
+
+def run_ls_dir(argv: list[str]) -> tuple[str, int]:
     """List directory contents like Unix ls (Windows builtin).
 
     Args:
         argv: [ "ls"|"dir", path?, -l?, -a|--all?, -1? ]. -l long, -a dotfiles, -1 one per line.
 
     Returns:
-        Formatted listing string.
+        (Formatted listing string, exit code). Error messages (missing files,
+        permission denied, unrecognized options) go to stderr, not the
+        listing; the exit code is 1 when any error was reported (bash: ls
+        exits nonzero on any operand it could not list, and an unknown
+        option produces usage and no listing at all).
     """
     paths: list[str] = []
     long_fmt = False
@@ -306,12 +323,13 @@ def run_ls_dir(argv: list[str]) -> str:
             if a == "--all":
                 show_all = True
             elif a == "--help":
-                return (
-                    "Usage: ls [path...] [-l] [-a] [-1] [--all]\n"
-                    "  -l long format, -a include dotfiles, -1 one entry per line."
-                )
+                return _LS_USAGE, 0
             else:
+                # bash: an unrecognized option prints the error plus usage
+                # to stderr and lists nothing.
                 print(f"ls: unrecognized option '{a}'", file=sys.stderr)
+                print(_LS_USAGE, file=sys.stderr)
+                return "", 1
             i += 1
             continue
         if a.startswith("-") and a != "-":
@@ -335,10 +353,13 @@ def run_ls_dir(argv: list[str]) -> str:
         if os.path.exists(joined):
             paths = [joined]
     lines: list[str] = []
+    failed = False
     for path in paths:
         path = os.path.expanduser(path)
         if not os.path.exists(path):
-            lines.append(f"ls: {path}: No such file or directory")
+            # bash: the error goes to stderr; remaining operands still list.
+            print(f"ls: {path}: No such file or directory", file=sys.stderr)
+            failed = True
             continue
         if os.path.isfile(path):
             if long_fmt:
@@ -367,7 +388,8 @@ def run_ls_dir(argv: list[str]) -> str:
                 # restricted/hidden entries on Windows. Try system dir as fallback.
                 if os.name == "nt" and _ls_fallback_via_cmd(list_path, show_all, long_fmt, one_per_line, path, paths, lines):
                     continue
-                lines.append(f"ls: {path}: Permission denied")
+                print(f"ls: {path}: Permission denied", file=sys.stderr)
+                failed = True
                 continue
             # Build minimal entries: (name, is_dir) for sorting/display
             for n in names:
@@ -379,16 +401,15 @@ def run_ls_dir(argv: list[str]) -> str:
                 except OSError:
                     entries.append((n, False))
         except OSError as err:
-            lines.append(f"ls: {path}: {err}")
+            detail = err.strerror if err.strerror else str(err)
+            print(f"ls: {path}: {detail}", file=sys.stderr)
+            failed = True
             continue
-        # Sort: directories first, then by name
-        def sort_key(ent: os.DirEntry | tuple[str, bool]) -> tuple[int, str]:
-            if isinstance(ent, tuple):
-                name, is_dir = ent
-                return (0 if is_dir else 1, name.lower())
-            return (0 if ent.is_dir() else 1, ent.name.lower())
+        # Sort: bash lists entries interleaved, all by name (no grouping).
+        def sort_key(ent: os.DirEntry | tuple[str, bool]) -> str:
+            return (ent[0] if isinstance(ent, tuple) else ent.name).lower()
         entries.sort(key=sort_key)
-        if path != "." and (len(paths) > 1 or long_fmt):
+        if path != "." and len(paths) > 1:
             lines.append(f"{path}:")
         def ent_name(ent: os.DirEntry | tuple[str, bool]) -> str:
             return ent[0] if isinstance(ent, tuple) else ent.name
@@ -431,7 +452,7 @@ def run_ls_dir(argv: list[str]) -> str:
                     row = []
         if path != "." and len(paths) > 1 and entries:
             lines.append("")
-    return "\n".join(lines)
+    return "\n".join(lines), 1 if failed else 0
 
 
 def make_builtins(
@@ -467,7 +488,7 @@ def make_builtins(
             os.environ["OLDPWD"] = prev
             return
         if path:
-            os.chdir(path)
+            os.chdir(os.path.expanduser(path))
         else:
             os.chdir(os.path.expanduser("~"))
         os.environ["OLDPWD"] = prev
@@ -503,7 +524,10 @@ def make_builtins(
             if set_exit_code:
                 set_exit_code(126)
             return 126
-        code = result.returncode if result.returncode is not None else 0
+        code = 0 if result.returncode is None else result.returncode
+        if code < 0:
+            # Killed by signal: report bash-style (128 + signum), not negative.
+            code = 128 - code
         if set_exit_code:
             set_exit_code(code)
         return code
@@ -519,6 +543,7 @@ def make_builtins(
                 list(args),
                 capture_output=True,
                 text=True,
+                errors="replace",  # undecodable bytes must not crash the shell
                 env=subprocess_env(),
             )
         except FileNotFoundError:
@@ -533,7 +558,10 @@ def make_builtins(
             if set_exit_code:
                 set_exit_code(126)
             return ("", msg, 126)
-        code = r.returncode if r.returncode is not None else 0
+        code = 0 if r.returncode is None else r.returncode
+        if code < 0:
+            # Killed by signal: report bash-style (128 + signum), not negative.
+            code = 128 - code
         if set_exit_code:
             set_exit_code(code)
         return (r.stdout or "", r.stderr or "", code)
@@ -605,8 +633,14 @@ def run_builtin_command(name: str, args: list[str]) -> str | int | None:
         Output string, exit code (int), or None if name is not a builtin.
     """
     if name == "cd":
-        path = " ".join(args).strip() if args else ""
         prev = os.getcwd()
+        if not args:
+            os.chdir(os.path.expanduser("~"))
+            os.environ["OLDPWD"] = prev
+            return ""
+        # bash joins args WITHOUT stripping: trailing spaces are part of the
+        # path (`cd "  "` fails like any other bad path).
+        path = " ".join(args)
         if path == "-":
             # bash: cd - goes to OLDPWD and prints the new directory.
             old = os.environ.get("OLDPWD")
@@ -616,25 +650,11 @@ def run_builtin_command(name: str, args: list[str]) -> str | int | None:
             os.chdir(old)
             os.environ["OLDPWD"] = prev
             return os.getcwd()
-        if path:
-            path = os.path.expanduser(path)
-            try:
-                os.chdir(path)
-            except FileNotFoundError:
-                # If relative path not found (e.g. "Application Data" from OneDrive),
-                # try under home (e.g. ~/Application Data).
-                # os.path.altsep is None on POSIX — guard before the membership test.
-                has_altsep = os.path.altsep is not None and os.path.altsep in path
-                if os.sep not in path and not has_altsep:
-                    home_path = os.path.join(os.path.expanduser("~"), path)
-                    if os.path.isdir(home_path):
-                        os.chdir(home_path)
-                    else:
-                        raise
-                else:
-                    raise
-        else:
-            os.chdir(os.path.expanduser("~"))
+        if path == "":
+            return ""  # bash: `cd ""` is a no-op with rc 0
+        # No home fallback: a missing directory is an error (bash reports and
+        # exits 1); dispatch turns the OSError into the bash-style message.
+        os.chdir(os.path.expanduser(path))
         os.environ["OLDPWD"] = prev
         return ""
 
@@ -674,6 +694,7 @@ def run_builtin_command(name: str, args: list[str]) -> str | int | None:
                 print(BUILTIN_HELP[topic])
             else:
                 print(f"Unknown builtin: {topic!r}", file=sys.stderr)
+                return 1  # bash: help with an unknown topic fails
         return ""
 
     return None
