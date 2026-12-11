@@ -69,6 +69,38 @@ def _quote_substitution_field(text: str) -> str:
     return "'" + text.replace("'", "'\\''") + "'"
 
 
+# Bash-only control-flow keywords. A line carrying one at a command position
+# cannot parse as Python and would arrive shredded by the `;`/`|` splitters
+# (per-fragment "command not found" / NameError); the shell reports the
+# construct once instead, pointing at the Python equivalent (DESIGN.md §1.1
+# rules 2-3). Python's if/while/for are NOT here: valid Python lines are
+# owned by _wants_python, and a bash `for` loop is caught by its do/done.
+_BASH_CONTROL_FLOW_KEYWORDS = frozenset({
+    "if", "then", "else", "elif", "fi",
+    "while", "until", "do", "done",
+    "case", "esac",
+})
+
+
+def _bash_control_flow_keyword(line: str) -> str | None:
+    """Return the first bash-only control-flow keyword at a command position.
+
+    Command position means the first word of a `;`/`&`/`|`-separated segment,
+    and the word must be unquoted — a quoted "if" is an argument, as in bash
+    (`echo if then fi` keeps working). Comments are ignored by the splitters.
+    Returns None when the line carries no such keyword.
+    """
+    for seg, _term in split_command_list(line):
+        for stage in _split_pipeline(seg):
+            words, _redirects, _bg = parse_redirects(stage)
+            if words:
+                w = words[0]
+                text = str(w)
+                if text in _BASH_CONTROL_FLOW_KEYWORDS and not getattr(w, "quote", ""):
+                    return text
+    return None
+
+
 def _protect_substitution_output(text: str, in_dq: bool) -> str:
     """Return command-substitution output in a form that survives re-tokenization.
 
@@ -1476,6 +1508,22 @@ class Shell:
         """
         if expand_subst:
             line = self._expand_command_substitution(line)
+        # Bash control-flow syntax is out of scope (DESIGN.md §1.1 rule 2);
+        # the splitters would shred such a line into per-fragment 127s and
+        # NameErrors — report the construct once instead (rule 3). Checked
+        # AFTER substitution so raw $(...) is never scanned (a substitution
+        # is diagnosed by its own child) and assignment RHS never false-
+        # positives; _eval_one re-checks already-substituted segments, so
+        # `&&`/`||` chain segments are covered too.
+        bash_kw = _bash_control_flow_keyword(line)
+        if bash_kw is not None:
+            print(
+                "pyshell: bash control-flow syntax isn't supported — "
+                f"use Python blocks (found: {bash_kw!r})",
+                file=sys.stderr,
+            )
+            self.executor._set_exit_code(1)
+            return None
         words, redirects, bg = parse_redirects(line)
         background = background or bg
         if any(is_operator(w, ";") for w in words) or any(

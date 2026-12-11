@@ -21,7 +21,7 @@ A command-line shell written in Python with **Python-like syntax**. Use Python e
 - **Startup config**: Put commands or Python in `~/.pyshellrc` or `./.pyshellrc`; they run automatically when the REPL starts.
 - **Glob expansion**: Command arguments like `*.py` or `src/**/*.py` are expanded to matching paths. A backslash-escaped `*` or `?` (e.g. `a\*`) stays literal while the rest of the word still globs (bash judges each character on its own).
 - **~ expansion**: `~` and `~user` in command arguments expand to home directories (e.g. `cd ~`, `cat ~/.pyshellrc`).
-- **$VAR expansion**: In commands, `$HOME`, `${PATH}`, etc. are expanded from the environment (e.g. `echo $PATH`). Mutating `os.environ` from Python is reflected in later expansions.
+- **$VAR expansion**: In commands, `$HOME`, `${PATH}`, etc. are expanded from the environment (e.g. `echo $PATH`). Mutating `os.environ` from Python is reflected in later expansions. Unsupported parameter expansions (`${X:-def}`, `${#X}`, `$*`, `$1`) warn on stderr naming the construct instead of silently going empty.
 - **Variable assignment**: `x=$(echo hello)` or `X=$Y` stores a shell variable in the shared namespace (visible to `$VAR` expansion and your Python code); `FOO=bar cmd` sets `FOO` in that command’s environment only, for that command. Lines that parse as Python stay Python — `X=abc` is a Python assignment.
 - **Subshell**: Wrap a command in parentheses to run it in a new pyshell process: `( cd /tmp && pwd )`. Changes (e.g. `cd`, variables) inside the subshell do not affect the current shell. Distinct from `$( ... )` (command substitution).
 

@@ -2132,3 +2132,149 @@ class TestShellAssignmentDispatch(unittest.TestCase):
             "zzq_q='lit $zzq_nothing_zz'; echo [$zzq_q]"
         )
         self.assertEqual(out.strip(), "[lit $zzq_nothing_zz]")
+
+
+class TestBashKeywordDiagnostic(unittest.TestCase):
+    """Regression (TODO item 4): a bash control-flow line was shredded by the
+    `;`/`|` splitters into per-fragment "command not found" / NameError
+    (`if true; then echo yes; fi` → three errors). One diagnostic now names
+    the construct and points at the Python equivalent (DESIGN.md §1.1 rules
+    2-3). Valid Python lines never reach the check; a keyword as an argument
+    or quoted is data, as in bash; a bash `for` loop is caught by its
+    do/done (Python owns the word `for`)."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+        self.shell.executor.set_history_callback(self.shell.get_history)
+
+    def _run(self, line):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out, code = self.shell._run_and_capture(line)
+        return out, code, err.getvalue()
+
+    def test_if_then_fi_diagnosed_once(self):
+        out, code, err = self._run("if true; then echo yes; fi")
+        self.assertEqual(out, "")
+        self.assertEqual(code, 1)
+        self.assertIn("bash control-flow syntax isn't supported", err)
+        self.assertIn("use Python blocks", err)
+        self.assertIn("'if'", err)
+        # No shredded fragments anymore.
+        self.assertNotIn("command not found", err)
+        self.assertNotIn("Error:", err)
+
+    def test_while_do_done_diagnosed(self):
+        out, code, err = self._run("while true; do echo x; done")
+        self.assertEqual(code, 1)
+        self.assertIn("bash control-flow syntax isn't supported", err)
+        self.assertNotIn("command not found", err)
+
+    def test_for_loop_caught_by_do(self):
+        out, code, err = self._run("for x in a b; do echo $x; done")
+        self.assertEqual(code, 1)
+        self.assertIn("bash control-flow syntax isn't supported", err)
+
+    def test_case_esac_diagnosed(self):
+        out, code, err = self._run("case x in y) echo z;; esac")
+        self.assertEqual(code, 1)
+        self.assertIn("bash control-flow syntax isn't supported", err)
+
+    def test_keyword_after_and_is_diagnosed_when_reached(self):
+        out, code, err = self._run("true && if true")
+        self.assertEqual(code, 1)
+        self.assertIn("bash control-flow syntax isn't supported", err)
+
+    def test_short_circuit_skips_without_diagnostic(self):
+        # bash semantics: `false && ...` never runs the right side, so the
+        # keyword is never reached and the line is not diagnosed.
+        out, code, err = self._run("false && if true")
+        self.assertEqual(code, 1)
+        self.assertNotIn("bash control-flow", err)
+
+    def test_keyword_as_argument_is_not_diagnosed(self):
+        out, code, err = self._run("echo if then fi")
+        self.assertEqual(out.strip(), "if then fi")
+        self.assertEqual(code, 0)
+        self.assertNotIn("bash control-flow", err)
+
+    def test_quoted_keyword_is_a_command_name(self):
+        out, code, err = self._run('"if" true')
+        self.assertEqual(code, 127)
+        self.assertIn("command not found", err)
+        self.assertNotIn("bash control-flow", err)
+
+    def test_pipeline_stage_keyword_diagnosed(self):
+        out, code, err = self._run("cat | if true")
+        self.assertEqual(code, 1)
+        self.assertIn("bash control-flow syntax isn't supported", err)
+
+    def test_python_blocks_unaffected(self):
+        self.assertTrue(self.shell._wants_python("if True: print(1)"))
+        self.assertTrue(self.shell._wants_python("for i in range(3):"))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.shell._eval('if True: print("py")')
+        self.assertEqual(buf.getvalue().strip(), "py")
+
+    def test_substitution_child_diagnoses_its_own_line(self):
+        out, code, err = self._run("echo $(if true; then echo x; fi)")
+        # The forked child reports the construct (stderr forwarded); the
+        # outer echo still succeeds, as in bash.
+        self.assertIn("bash control-flow syntax isn't supported", err)
+        self.assertEqual(code, 0)
+
+    def test_substituted_keyword_value_is_data(self):
+        out, code, err = self._run("zzq_k=$(echo if); echo [$zzq_k]")
+        self.assertEqual(out.strip(), "[if]")
+        self.assertEqual(code, 0)
+        self.assertNotIn("bash control-flow", err)
+
+
+class TestErrorReportingContract(unittest.TestCase):
+    """TODO item 11: the dispatch reporting contract (DESIGN.md §3.4). Every
+    failure path reports exactly once on stderr, $? reflects the failure
+    (1 for a Python error, 127 for a command miss, 128+N for a signal), and
+    the line/list continues. The NameError on an unknown bare word is Python
+    behavior, not a bug (DESIGN.md §1.1 rule 1)."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+        self.shell.executor.set_history_callback(self.shell.get_history)
+
+    def _run(self, line):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out, code = self.shell._run_and_capture(line)
+        return out, code, err.getvalue()
+
+    def test_unknown_name_reports_once_code_1(self):
+        out, code, err = self._run("nosuchword_zz")
+        self.assertEqual(code, 1)
+        self.assertEqual(err.count("Error:"), 1)
+        self.assertIn("nosuchword_zz", err)
+
+    def test_path_like_miss_reports_127_once(self):
+        out, code, err = self._run("./nosuchprog_zz")
+        self.assertEqual(code, 127)
+        self.assertEqual(err.count("command not found"), 1)
+        self.assertIn("nosuchprog_zz", err)
+
+    def test_list_continues_after_a_failing_segment(self):
+        out, code, err = self._run("echo a; nosuchword_zz; echo b")
+        self.assertEqual(out.strip(), "a\nb")
+        self.assertEqual(code, 0)  # the last segment's status
+        self.assertEqual(err.count("Error:"), 1)
+
+    def test_substitution_child_reports_once_and_line_continues(self):
+        out, code, err = self._run("echo a; echo $(nosuchword_zz); echo b")
+        self.assertEqual(out, "a\n\nb\n")
+        self.assertEqual(code, 0)  # the outer commands' statuses (bash)
+        self.assertEqual(err.count("Error:"), 1)  # the child reported once
+
+    def test_failing_command_is_silent_with_code(self):
+        out, code, err = self._run("false")
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "")  # $? is the report; no error text

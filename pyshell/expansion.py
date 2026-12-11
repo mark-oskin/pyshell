@@ -9,9 +9,29 @@ are never expanded or globbed.
 
 import glob as glob_module
 import os
+import re
+import sys
 from typing import Any
 
 _LITERAL = "l"
+
+# A ${...} body that names a variable outright. Anything else (operator
+# forms like :- :? := :+ # % ## %%, length ${#X}, positional ${1}) is an
+# unsupported expansion — warned, not silently empty (DESIGN.md §1.1 rule 3).
+_SIMPLE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _warn_unsupported_expansion(text: str, effect: str) -> None:
+    """Name an unsupported parameter expansion on stderr (rule 3: loud).
+
+    Output behavior is deliberately unchanged — operator forms expand to
+    empty, special parameters stay literal — so the warning adds signal
+    without altering what lines print.
+    """
+    print(
+        f"pyshell: warning: unsupported parameter expansion {text}; {effect}",
+        file=sys.stderr,
+    )
 
 
 def _quote_of(item: Any) -> str:
@@ -59,7 +79,13 @@ def _expand_vars_masked(s: str, env: dict[str, Any], mask: str) -> str:
                 end = s.find("}", i + 2)
                 if end != -1:
                     key = s[i + 2 : end]
-                    result.append(str(env.get(key, os.environ.get(key, ""))))
+                    if _SIMPLE_NAME_RE.match(key):
+                        result.append(str(env.get(key, os.environ.get(key, ""))))
+                    else:
+                        # Operator/length/substring/positional form: not
+                        # supported — loud, not silent-empty (rule 3).
+                        _warn_unsupported_expansion(s[i : end + 1], "expanding to empty")
+                        result.append("")
                     i = end + 1
                     continue
             elif s[i + 1] == "?":
@@ -73,8 +99,27 @@ def _expand_vars_masked(s: str, env: dict[str, Any], mask: str) -> str:
                 while j < n and (s[j].isalnum() or s[j] == "_"):
                     j += 1
                 key = s[i + 1 : j]
-                result.append(str(env.get(key, os.environ.get(key, ""))))
+                if key[0].isdigit():
+                    # Positional parameter ($1...$9): not supported — warn,
+                    # keep the silent-empty output so lines do not change.
+                    _warn_unsupported_expansion("$" + key, "expanding to empty")
+                    result.append("")
+                else:
+                    result.append(str(env.get(key, os.environ.get(key, ""))))
                 i = j
+                continue
+            elif s[i + 1] == "$":
+                # $$ (PID): not supported — warn, keep the literal.
+                _warn_unsupported_expansion("$$", "leaving it literal")
+                result.append("$$")
+                i += 2
+                continue
+            elif s[i + 1] in "*@#!-":
+                # $* $@ $# $! $-: not supported — warn, keep the literal (the
+                # character itself is appended by the next loop iteration).
+                _warn_unsupported_expansion("$" + s[i + 1], "leaving it literal")
+                result.append("$")
+                i += 1
                 continue
         result.append(s[i])
         i += 1

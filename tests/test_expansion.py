@@ -1,8 +1,10 @@
 """Tests for $VAR, ~, and glob expansion in command arguments."""
 
+import io
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 
 from pyshell.expansion import (
     expand_command_argv,
@@ -198,3 +200,69 @@ class TestEscapedGlob(unittest.TestCase):
         open(os.path.join(self._td.name, "ab"), "w").close()
         out = self._expand("echo $X*", {"X": "a"})
         self.assertEqual(out, ["echo", "ab"])
+
+
+class TestUnsupportedExpansionWarnings(unittest.TestCase):
+    """Rule 3 (DESIGN.md §1.1): unsupported parameter expansions must be
+    loud, not silent-empty. Output behavior is unchanged — ${...} operator/
+    length/substring/positional forms expand to empty, special parameters
+    ($* $@ $! $- $$) stay literal — but the warning names the construct."""
+
+    def _capture(self, fn):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out = fn()
+        return out, err.getvalue()
+
+    def test_braced_operator_form_warns(self):
+        out, err = self._capture(lambda: expand_vars_in_string("${NOPE_XYZ:-default}", {}))
+        self.assertEqual(out, "")
+        self.assertIn("unsupported parameter expansion ${NOPE_XYZ:-default}", err)
+        self.assertIn("expanding to empty", err)
+
+    def test_braced_length_form_warns(self):
+        out, err = self._capture(lambda: expand_vars_in_string("${#NOPE_XYZ}", {}))
+        self.assertEqual(out, "")
+        self.assertIn("${#NOPE_XYZ}", err)
+
+    def test_substring_form_warns(self):
+        out, err = self._capture(lambda: expand_vars_in_string("${X_Y%pat}", {"X_Y": "value"}))
+        self.assertEqual(out, "")
+        self.assertIn("${X_Y%pat}", err)
+
+    def test_positional_warns_and_stays_empty(self):
+        out, err = self._capture(lambda: expand_vars_in_string("$1", {}))
+        self.assertEqual(out, "")
+        self.assertIn("$1", err)
+
+    def test_special_params_warn_and_stay_literal(self):
+        out, err = self._capture(lambda: expand_vars_in_string("a$*b", {}))
+        self.assertEqual(out, "a$*b")  # literal output preserved
+        self.assertIn("$*", err)
+        out, err = self._capture(lambda: expand_vars_in_string("$$", {}))
+        self.assertEqual(out, "$$")
+        self.assertIn("$$", err)
+        out, err = self._capture(lambda: expand_vars_in_string("$# $@ $! $-", {}))
+        self.assertEqual(out, "$# $@ $! $-")
+        for form in ("$#", "$@", "$!", "$-"):
+            self.assertIn(form, err)
+
+    def test_simple_forms_stay_quiet(self):
+        out, err = self._capture(lambda: (
+            expand_vars_in_string("${HOME}", {"HOME": "/h"}),
+            expand_vars_in_string("$HOME", {"HOME": "/h"}),
+            expand_vars_in_string("$?", {"last_exit_code": 3}),
+            expand_vars_in_string("$UNKNOWN_XYZ", {}),
+        ))
+        self.assertEqual(out, ("/h", "/h", "3", ""))
+        self.assertEqual(err, "")
+
+    def test_masked_literals_stay_quiet(self):
+        # A single-quoted or backslash-escaped $ is data, never an expansion.
+        from pyshell.tokenizer import tokenize
+        out, err = self._capture(lambda: (
+            expand_command_argv(tokenize("echo '${X:-y}'"), {}),
+            expand_command_argv(tokenize("echo \\$1"), {}),
+        ))
+        self.assertEqual(out, (["echo", "${X:-y}"], ["echo", "$1"]))
+        self.assertEqual(err, "")
