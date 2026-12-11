@@ -10,10 +10,10 @@ A command-line shell written in Python with **Python-like syntax**. Use Python e
 - **Built-in commands**: `cd`, `pwd`, `exit`, `env`, `alias`, `unalias`, `jobs`, `fg`, `bg`, `help` (as commands or from Python). You can type `pwd` or `pwd()` — both work.
 - **PATH**: External commands (e.g. `ls`) are resolved using your `PATH`. On **Windows**, `ls`, `dir`, `cat`, and `echo` are built-in (Unix-style) when not on PATH.
 - **true / false**: Built-in no-ops that set exit code 0 or 1 (e.g. for `false || echo failed`).
-- **mkdir -p**: Built-in `mkdir` supports `-p` / `--parents` to create parent directories on all platforms.
+- **mkdir**: Built-in `mkdir` supports `-p` / `--parents`, `-v`, `-m MODE` (octal) and `--` on all platforms.
 - **Aliases**: `alias ll='ls -la'` then type `ll`; `unalias ll` to remove. Use `alias` with no args to list, `alias name` to print one definition (exit 1 if missing).
-- **Redirects**: `> file`, `>> file`, `< file`, `<<< string` (here-string), `2> err`, `2>> err`, `2>&1`, `>&2` (e.g. `echo hi > out.txt`, `echo err >&2`, `cat <<< "hello"`). A redirect with no command (`> file`) still creates/truncates the file.
-- **Background jobs**: End a command (or a whole pipeline) with `&` to run in background; `jobs` to list, `fg` to bring last job to foreground. Finished jobs are dropped with a `[id] Done`/`Terminated` notice on the next prompt.
+- **Redirects**: `> file`, `>> file`, `< file`, `<<< string` (here-string), `2> err`, `2>> err`, `2>&1`, `>&2`, `&> both`, `&>> both` (e.g. `echo hi > out.txt`, `echo err >&2`, `cat <<< "hello"`). A redirect with no command (`> file`) still creates/truncates the file.
+- **Background jobs**: End a command (or a whole pipeline) with `&` to run in background; `jobs` to list, `fg` to bring last job to foreground. Finished jobs are dropped with a `[id] Done`/`Terminated` notice on the next prompt. Ctrl-Z stops a running foreground command or pipeline of external commands (`[1]+ Stopped …`); `bg` resumes it in the background and `fg` brings it back. `kill` accepts `-SIG`, `-s SIG`, `-n N` and job specs (`%1`, `%%`).
 - **Sequential commands**: `cmd1; cmd2` runs each segment in order, each with its own redirects and background flag; the exit code is the last segment's. A failing segment reports its error and the list continues (bash). A bare `&` also separates (`cmd1 & cmd2` backgrounds the first, like bash). A `#` that starts a word begins a comment — operators inside it are ignored (bash-style).
 - **Custom prompt**: `prompt(">>> ")` or `prompt("{base} $ ")`; placeholders: `{cwd}`, `{base}`, `{user}`, `{hostname}`, `{time}`, `{exit}`, `{jobs}` (see [Prompt placeholders](#prompt-placeholders)).
 - **Tab completion**: Commands (builtins + PATH), filenames (including `~/...` against your home directory), and variables.
@@ -22,8 +22,11 @@ A command-line shell written in Python with **Python-like syntax**. Use Python e
 - **Glob expansion**: Command arguments like `*.py` or `src/**/*.py` are expanded to matching paths. A backslash-escaped `*` or `?` (e.g. `a\*`) stays literal while the rest of the word still globs (bash judges each character on its own).
 - **~ expansion**: `~` and `~user` in command arguments expand to home directories (e.g. `cd ~`, `cat ~/.pyshellrc`).
 - **$VAR expansion**: In commands, `$HOME`, `${PATH}`, etc. are expanded from the environment (e.g. `echo $PATH`). Mutating `os.environ` from Python is reflected in later expansions. Unsupported parameter expansions (`${X:-def}`, `${#X}`, `$*`, `$1`) warn on stderr naming the construct instead of silently going empty.
-- **Variable assignment**: `x=$(echo hello)` or `X=$Y` stores a shell variable in the shared namespace (visible to `$VAR` expansion and your Python code); `FOO=bar cmd` sets `FOO` in that command’s environment only, for that command. Lines that parse as Python stay Python — `X=abc` is a Python assignment.
-- **Subshell**: Wrap a command in parentheses to run it in a new pyshell process: `( cd /tmp && pwd )`. Changes (e.g. `cd`, variables) inside the subshell do not affect the current shell. Distinct from `$( ... )` (command substitution).
+- **Variable assignment**: `x=$(echo hello)` or `X=$Y` stores a shell variable in the shared namespace (visible to `$VAR` expansion and your Python code); its status is the substitution's (`x=$(false)` sets `$?` to 1). Assigning a name that is already in the environment updates the environment too (`PATH=$PATH:~/bin` reaches child processes). `FOO=bar cmd` sets `FOO` in that command’s environment only, for that command. Lines that parse as Python stay Python — `X=abc` is a Python assignment, and `id = 5` binds a variable rather than running `/usr/bin/id`.
+- **export**: `export NAME=value`, or `export NAME` for an existing shell variable, puts it in the environment of every later command; `export -n NAME` takes it out again; `export` alone lists exported variables.
+- **Command substitution and arithmetic**: `$(cmd)` and `` `cmd` `` insert a command's output (each runs in a forked child, so `cd` inside it does not leak; substitutions in a `;`/`&&` list run when their own segment runs). `$((expr))` evaluates a **Python** expression over shell variables — `$((n + 1))`, `$((7 // 2))`; an unset name counts as 0.
+- **Subshell**: Wrap a command in parentheses to run it in a new pyshell process: `( cd /tmp && pwd )`, also as one part of a list (`(cd build && make) || echo failed`). Changes (e.g. `cd`, variables) inside the subshell do not affect the current shell. Distinct from `$( ... )` (command substitution). A parenthesized line that is Python — `(1 + 2) * 3`, `(a, b) = 1, 2` — stays Python.
+- **Negation**: `! cmd` runs `cmd` and inverts its exit status.
 
 ## Installation
 
@@ -148,7 +151,9 @@ pyshell reads one **logical line** per command. Each time you press Enter, one p
 |-----------|-----------------|
 | Pure Python (`for`, `def`, `if`, …) | After a header ending in `:`, pyshell shows `...` for the body; the block ends at a blank line or at your first line typed back at the header's indentation (e.g. your next command). |
 | Unclosed quotes or brackets | Automatic `...` until delimiters balance. A command line with a stray quote (`echo don't`) runs as-is — the quote is an argument. |
-| Explicit line split | End the line with `\`; the next prompt is `...`. After a complete statement, block header, or shell operator the `\` means "more input"; after an incomplete expression it acts as a Python line continuation. |
+| Explicit line split | End the line with `\`; the next prompt is `...`. In Python the `\` is Python's own line continuation (`total = 1 + \` then `2`); when joining would not parse, it simply means "more input". On a shell command it is bash's continuation (`cp a \` then `   b`). A `\` at the end of a comment does not continue. |
+| Quoted text across lines | A command argument whose quote opens at the start of a word continues until it closes, as in bash (`python3 -c "` … `"`). |
+| `else`, `except`, decorators | `else:`/`elif`/`except`/`finally` typed at the header's indentation continue the block; a decorator line waits for its `def`. |
 | Shell command `\|` multiline Python | The line is a pipeline, not pure Python — use `\` at the end of **every** line until the full pipeline is typed (including right after `\|`). |
 
 Pure Python (automatic `...` after `:`):

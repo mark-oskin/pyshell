@@ -42,8 +42,137 @@ BARE_DUP_RE = re.compile(r"^>&\d+$")
 
 _LITERAL = "l"
 _NORMAL = "n"
+# Per-character quote context in Word.esc (expansion judges each character
+# on its own, like bash: `'user='$HOME` expands $HOME, `"$d"/*.txt` globs).
+_SQUOTED = "s"  # inside '...' or $'...': literal
+_DQUOTED = "d"  # inside "...": $VAR expands, no glob / tilde
 
 _WHITESPACE = " \t\r\n"
+
+# ANSI-C escapes for $'...' (bash 3.2 set).
+_ANSI_C_SIMPLE = {
+    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n",
+    "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
+}
+
+
+def subst_span_end(line: str, i: int) -> int:
+    """Return the index just past a ``$(...)`` or backtick substitution at ``i``.
+
+    Quote- and escape-aware, nesting included (``$(echo "$(pwd)")``), so the
+    tokenizer and the list/pipeline splitters can treat a substitution as
+    opaque word content — its inner ``;``, ``|``, ``&``, and quotes belong to
+    the substituted command (bash). Returns -1 when ``line[i:]`` does not
+    start a substitution or the substitution is unterminated.
+    """
+    n = len(line)
+    if line.startswith("$(", i):
+        depth = 1
+        j = i + 2
+        quote: str | None = None
+        while j < n:
+            ch = line[j]
+            if quote == "'":
+                if ch == "'":
+                    quote = None
+                j += 1
+                continue
+            if quote == '"':
+                if ch == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if ch == '"':
+                    quote = None
+                    j += 1
+                    continue
+                if line.startswith("$(", j) or ch == "`":
+                    end = subst_span_end(line, j)
+                    if end == -1:
+                        return -1
+                    j = end
+                    continue
+                j += 1
+                continue
+            if ch == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if ch in "'\"":
+                quote = ch
+                j += 1
+                continue
+            if ch == "`":
+                end = subst_span_end(line, j)
+                if end == -1:
+                    return -1
+                j = end
+                continue
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return j + 1
+            j += 1
+        return -1
+    if i < n and line[i] == "`":
+        j = i + 1
+        while j < n:
+            if line[j] == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if line[j] == "`":
+                return j + 1
+            j += 1
+        return -1
+    return -1
+
+
+def ansi_c_span(line: str, i: int) -> tuple[str, int] | None:
+    """Decode a bash ``$'...'`` string starting at ``line[i]`` (the ``$``).
+
+    Returns ``(decoded_text, index_after_closing_quote)``, or None when
+    ``line[i:]`` is not a terminated ``$'...'`` string.
+    """
+    n = len(line)
+    if not line.startswith("$'", i):
+        return None
+    out: list[str] = []
+    j = i + 2
+    while j < n:
+        ch = line[j]
+        if ch == "'":
+            return "".join(out), j + 1
+        if ch == "\\" and j + 1 < n:
+            nxt = line[j + 1]
+            if nxt in _ANSI_C_SIMPLE:
+                out.append(_ANSI_C_SIMPLE[nxt])
+                j += 2
+                continue
+            if nxt in "01234567":
+                k = j + 1
+                while k < n and k < j + 4 and line[k] in "01234567":
+                    k += 1
+                out.append(chr(int(line[j + 1 : k], 8) & 0xFF))
+                j = k
+                continue
+            if nxt == "x":
+                k = j + 2
+                while k < n and k < j + 4 and line[k] in "0123456789abcdefABCDEF":
+                    k += 1
+                if k > j + 2:
+                    out.append(chr(int(line[j + 2 : k], 16)))
+                    j = k
+                    continue
+            if nxt == "c" and j + 2 < n:
+                out.append(chr(ord(line[j + 2]) & 0x1F))
+                j += 3
+                continue
+            out.append(ch + nxt)  # unknown escape: kept verbatim (bash)
+            j += 2
+            continue
+        out.append(ch)
+        j += 1
+    return None
 
 
 class Word(str):
@@ -51,12 +180,14 @@ class Word(str):
 
     Attributes:
         quote: ``""`` (unquoted), ``"'"`` (single-quoted), or ``'"'``
-            (double-quoted). Single quoting anywhere in the word makes the
-            whole word literal; otherwise double quoting anywhere allows
-            ``$VAR`` but not globs or ``~``.
-        esc: mask with the same length as the word text; ``"l"`` marks a
-            character produced by a backslash escape (never expanded or
-            globbed), ``"n"`` marks a normal character.
+            (double-quoted) — a whole-word summary: single quoting anywhere
+            gives ``"'"``, else double quoting anywhere gives ``'"'``.
+        esc: per-character context mask with the same length as the word
+            text: ``"n"`` unquoted, ``"l"`` produced by a backslash escape,
+            ``"s"`` single-quoted, ``"d"`` double-quoted. Expansion judges
+            each character by its own context (bash), so a word mixing
+            quoted and unquoted parts expands only its unquoted ``$VAR``,
+            ``~``, and glob characters.
     """
 
     __slots__ = ("quote", "esc")
@@ -64,7 +195,10 @@ class Word(str):
     def __new__(cls, text: str, quote: str = QUOTE_NONE) -> "Word":
         self = super().__new__(cls, text)
         self.quote = quote
-        self.esc = _NORMAL * len(text)
+        # A Word built directly with a whole-word quote is quoted throughout;
+        # tokenize() overwrites esc with the real per-character mask.
+        ctx = _SQUOTED if quote == QUOTE_SINGLE else _DQUOTED if quote == QUOTE_DOUBLE else _NORMAL
+        self.esc = ctx * len(text)
         return self
 
 
@@ -110,10 +244,13 @@ def tokenize(line: str) -> list[Word]:
                 pending_quote_idx = None
             else:
                 buf.append(c)
-                mask.append(_NORMAL)
+                mask.append(_SQUOTED)
             i += 1
             continue
         if quote == QUOTE_DOUBLE:
+            if c == "\\" and i + 1 < n and line[i + 1] == "\n":
+                i += 2  # backslash-newline inside "..." is removed (bash)
+                continue
             if c == "\\" and i + 1 < n and line[i + 1] in '"\\$`':
                 buf.append(line[i + 1])
                 mask.append(_LITERAL)
@@ -127,26 +264,51 @@ def tokenize(line: str) -> list[Word]:
                     word_quote = QUOTE_DOUBLE
                 i += 1
                 continue
-            if c == "\\" and i + 1 >= n:
-                buf.append(c)
-                mask.append(_NORMAL)
-                i += 1
-                continue
+            if c == "$" or c == "`":
+                # An (unexpanded) substitution inside "..." is opaque: its
+                # own quotes must not end the double-quoted region.
+                end = subst_span_end(line, i)
+                if end != -1:
+                    buf.extend(line[i:end])
+                    mask.extend(_DQUOTED * (end - i))
+                    i = end
+                    continue
             buf.append(c)
-            mask.append(_NORMAL)
+            mask.append(_DQUOTED)
             i += 1
             continue
         # Unquoted context.
         if c == "\\" and i + 1 < n:
-            word_started = True
             nxt = line[i + 1]
             if nxt == "\n":
-                i += 2  # line continuation
+                # Line continuation: removed entirely — it neither starts
+                # nor ends a word (bash: `cp a \` + newline + `b` → cp a b).
+                i += 2
                 continue
+            word_started = True
             buf.append(nxt)
             mask.append(_LITERAL)
             i += 2
             continue
+        if c == "$" and i + 1 < n and line[i + 1] == "'":
+            ansi = ansi_c_span(line, i)
+            if ansi is not None:
+                text, i = ansi
+                buf.extend(text)
+                mask.extend(_SQUOTED * len(text))
+                word_quote = QUOTE_SINGLE
+                word_started = True
+                continue
+        if (c == "$" and i + 1 < n and line[i + 1] == "(") or c == "`":
+            # Command substitution: opaque word content (bash) — operators,
+            # quotes, and comments inside belong to the substituted command.
+            end = subst_span_end(line, i)
+            if end != -1:
+                buf.extend(line[i:end])
+                mask.extend(_NORMAL * (end - i))
+                word_started = True
+                i = end
+                continue
         if c == "\\":
             word_started = True
             i += 1  # trailing backslash: drop
@@ -195,6 +357,17 @@ def tokenize(line: str) -> list[Word]:
                 flush()
                 words.append(Word(SEMICOLON))
                 i += 1
+                continue
+            if c == "&" and i + 1 < n and line[i + 1] == ">" and not bare_fd:
+                # `&>file` / `&>>file`: stdout and stderr to a file (bash),
+                # never a background `&` followed by a redirect.
+                flush()
+                if i + 2 < n and line[i + 2] == ">":
+                    words.append(Word("&>>"))
+                    i += 3
+                else:
+                    words.append(Word("&>"))
+                    i += 2
                 continue
             if c == "&" and not (bare_fd and i + 1 < n and line[i + 1] == ">"):
                 flush()
@@ -295,6 +468,11 @@ def has_top_level_shell_op(line: str) -> bool:
                 return False  # rest of line is a comment
             i += 1
             continue
+        if c == "`":
+            end = subst_span_end(stripped, i)
+            if end != -1:
+                i = end  # backtick substitution: opaque, like $( ) (bracketed)
+                continue
         if c in "\"'":
             triple = stripped[i : i + 3]
             if triple in ('"""', "'''"):

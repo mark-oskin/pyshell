@@ -266,3 +266,63 @@ class TestUnsupportedExpansionWarnings(unittest.TestCase):
         ))
         self.assertEqual(out, (["echo", "${X:-y}"], ["echo", "$1"]))
         self.assertEqual(err, "")
+
+
+class TestAuditFixes20261211(unittest.TestCase):
+    """Regressions from the 2026-12-11 audit (per-character expansion)."""
+
+    def setUp(self):
+        from pyshell.tokenizer import tokenize
+        self.tok = tokenize
+        self.env = {"HOME": "/h", "ext": "txt", "d": "."}
+
+    def test_mixed_quoting_expands_unquoted_part(self):
+        self.assertEqual(expand_command_argv(self.tok("'user='$HOME"), self.env), ["user=/h"])
+        self.assertEqual(expand_command_argv(self.tok("\"$HOME\"'$HOME'"), self.env), ["/h$HOME"])
+
+    def test_escaped_glob_stays_literal_next_to_a_variable(self):
+        # `rm \*.$ext` must name the literal *.txt, never every .txt file.
+        with tempfile.TemporaryDirectory() as td:
+            for name in ("*.txt", "a.txt", "b.txt", "ab1"):
+                open(os.path.join(td, name), "w").close()
+            start = os.getcwd()
+            os.chdir(td)
+            try:
+                self.assertEqual(expand_command_argv(self.tok("\\*.$ext"), self.env), ["*.txt"])
+                self.assertEqual(expand_command_argv(self.tok("'*'.$ext"), self.env), ["*.txt"])
+                # An escaped [ is literal; the unescaped * still globs.
+                self.assertEqual(expand_command_argv(self.tok("\\[ab\\]*"), self.env), ["[ab]*"])
+                # A double-quoted variable next to an unquoted glob still globs.
+                self.assertEqual(
+                    expand_command_argv(self.tok('"$d"/*.txt'), self.env),
+                    ["./*.txt", "./a.txt", "./b.txt"],
+                )
+            finally:
+                os.chdir(start)
+
+    def test_unquoted_empty_expansion_is_dropped(self):
+        env = {}
+        self.assertEqual(
+            expand_command_argv(self.tok("a $NOPE_ZZQ b"), env), ["a", "b"]
+        )
+        # A quoted empty word stays an argument (bash).
+        self.assertEqual(expand_command_argv(self.tok('a "$NOPE_ZZQ" b'), env), ["a", "", "b"])
+        self.assertEqual(expand_command_argv(self.tok("a '' b"), env), ["a", "", "b"])
+
+    def test_positional_parameter_is_one_digit(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(expand_command_argv(self.tok("$1st"), {}), ["st"])
+        self.assertIn("$1;", err.getvalue())
+
+    def test_assignment_tilde_after_colon(self):
+        from pyshell.expansion import expand_assignment_value
+        home = os.path.expanduser("~")
+        (w,) = self.tok("X=/a:~/bin:~")
+        self.assertEqual(expand_assignment_value(w, {}, offset=2), f"/a:{home}/bin:{home}")
+        (w,) = self.tok("X='~'/a")
+        self.assertEqual(expand_assignment_value(w, {}, offset=2), "~/a")
+
+    def test_redirect_path_mixed_quotes(self):
+        (w,) = self.tok("'out '$ext")
+        self.assertEqual(expand_redirect_path(w, self.env), "out txt")

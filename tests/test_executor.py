@@ -521,17 +521,26 @@ class TestJobControlSuspend(unittest.TestCase):
             self.skipTest("No WIFSTOPPED (Unix job control)")
         ex = Executor()
         ex.set_exit_callback(lambda code: None)
-        # Start a process that we can stop with SIGTSTP
+        # SIGSTOP, not SIGTSTP: the new session's group is orphaned, and the
+        # kernel discards terminal stop signals sent to orphaned groups.
         proc = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(999)"],
             start_new_session=True,
         )
         try:
-            os.kill(proc.pid, signal.SIGTSTP)
-            time.sleep(0.2)
-            _, st = os.waitpid(proc.pid, os.WNOHANG | os.WUNTRACED)
-            if not os.WIFSTOPPED(st):
-                self.skipTest("Process did not stop (no TTY?)")
+            os.kill(proc.pid, signal.SIGSTOP)
+            # Wait for the stop without consuming its wait status: `jobs`
+            # must observe it by polling.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                r = subprocess.run(
+                    ["ps", "-o", "stat=", "-p", str(proc.pid)], capture_output=True, text=True
+                )
+                if r.stdout.strip().startswith("T"):
+                    break
+                time.sleep(0.02)
+            else:
+                self.skipTest("Process did not stop")
             ex._jobs.append({
                 "id": 1,
                 "procs": [proc],
@@ -1073,9 +1082,12 @@ class TestMkdirBuiltin(unittest.TestCase):
         return ok, err.getvalue()
 
     def test_unknown_flag_errors(self):
-        ok, err = self._run_mkdir(["mkdir", "--verbose", "x"])
-        self.assertFalse(ok)
-        self.assertIn("unrecognized option", err)
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "x")
+            ok, err = self._run_mkdir(["mkdir", "--bogus", target])
+            self.assertFalse(ok)
+            self.assertIn("unrecognized option", err)
+            self.assertFalse(os.path.exists(target))  # nothing created
 
     def test_missing_operand_errors(self):
         ok, err = self._run_mkdir(["mkdir"])
@@ -1870,7 +1882,9 @@ class TestJobStatusVocabulary(unittest.TestCase):
     def test_finished_state_words(self):
         from pyshell.executor import _finished_state
         self.assertEqual(_finished_state(0), "Done")
-        self.assertEqual(_finished_state(1), "Done")
+        # bash: a nonzero normal exit is "Exit N", not "Done".
+        self.assertEqual(_finished_state(1), "Exit 1")
+        self.assertEqual(_finished_state(3), "Exit 3")
         self.assertEqual(_finished_state(-15), "Terminated")
 
     def test_jobs_table_uses_capitalized_words(self):
@@ -1983,3 +1997,531 @@ class TestShellAssignment(unittest.TestCase):
         assigns, rest = _split_assignments(["cmd", "zzq_x=1"], env)
         self.assertEqual(assigns, [])
         self.assertEqual(rest, ["cmd", "zzq_x=1"])
+
+
+# ---------------------------------------------------------------------------
+# Command-execution audit fixes (redirect fd model, pipeline stage failures,
+# exec fallbacks, job state/notices, kill/mkdir/pushd/lookup-cache).
+# End-to-end coverage through real scripts and a pty: tests/test_e2e_jobs.py.
+# ---------------------------------------------------------------------------
+
+
+def _quiet_executor():
+    ex = Executor()
+    ex.set_exit_callback(lambda code: None)
+    return ex
+
+
+class TestOpenRedirectsFdModel(unittest.TestCase):
+    """_open_redirects models fds 1/2 in order, like bash."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.d = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _open(self, redirects):
+        from pyshell.executor import _open_redirects
+        result = _open_redirects(redirects)
+        self.addCleanup(lambda: [f.close() for f in result[:3] if f is not None])
+        return result
+
+    def test_dup_then_stdout_redirect_targets_original_stdout(self):
+        e, o = os.path.join(self.d, "e"), os.path.join(self.d, "o")
+        out_f, err_f, _in, to_stdout, to_orig = self._open([("2>", e), ("2>&1", None), (">", o)])
+        self.assertTrue(to_orig)  # `2>e 2>&1 >o`: stderr → the original stdout, not e
+        self.assertFalse(to_stdout)
+        self.assertIsNone(err_f)
+        self.assertEqual(out_f.name, o)
+        self.assertTrue(os.path.exists(e))  # still created, like bash
+
+    def test_dup_captures_stdout_file_at_that_point(self):
+        a, b = os.path.join(self.d, "a"), os.path.join(self.d, "b")
+        out_f, err_f, _in, to_stdout, to_orig = self._open([(">", a), ("2>&1", None), (">", b)])
+        self.assertEqual(err_f.name, a)  # `>a 2>&1 >b`: stderr → a
+        self.assertEqual(out_f.name, b)
+        self.assertFalse(to_stdout or to_orig)
+
+    def test_plain_dup_follows_stdout(self):
+        _o, err_f, _in, to_stdout, to_orig = self._open([("2>&1", None)])
+        self.assertTrue(to_stdout)
+        self.assertFalse(to_orig)
+        self.assertIsNone(err_f)
+
+    def test_file_then_dup_shares_the_file(self):
+        f = os.path.join(self.d, "f")
+        out_f, err_f, _in, _s, _o = self._open([(">", f), ("2>&1", None)])
+        self.assertIs(out_f, err_f)
+
+    def test_apply_redirects_resolves_orig_stdout_to_a_dup(self):
+        from pyshell.executor import _apply_redirects
+        o = os.path.join(self.d, "o")
+        out_f, err_f, _in, to_stdout = _apply_redirects([("2>&1", None), (">", o)])
+        try:
+            self.assertFalse(to_stdout)
+            self.assertIsNotNone(err_f)  # a closable dup of the shell's stdout
+            self.assertIsNot(err_f, sys.stdout)
+        finally:
+            out_f.close()
+            err_f.close()
+
+    def test_builtin_dup_then_redirect_writes_stderr_to_previous_stdout(self):
+        ex = _quiet_executor()
+        o = os.path.join(self.d, "o")
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()) as err:
+            ex.run_command(["type", "nosuch_cmd_zq"], redirects=[("2>&1", None), (">", o)])
+        self.assertIn("nosuch_cmd_zq: not found", out.getvalue())
+        self.assertEqual(err.getvalue(), "")
+
+
+class TestPipelineStageRedirectsAndFailures(unittest.TestCase):
+    """Per-stage stderr redirects are honored; a failed stage fails alone."""
+
+    def test_builtin_stage_stderr_to_devnull(self):
+        ex = _quiet_executor()
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            ex.run_pipeline(
+                [["type", "nosuch_cmd_zq"], ["cat"]],
+                segment_redirects=[[("2>", os.devnull)], []],
+            )
+        self.assertNotIn("nosuch_cmd_zq", err.getvalue())
+
+    def test_builtin_stage_dup_feeds_pipe(self):
+        ex = _quiet_executor()
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()) as err:
+            ex.run_pipeline(
+                [["type", "nosuch_cmd_zq"], ["cat"]],
+                segment_redirects=[[("2>&1", None)], []],
+            )
+        self.assertIn("nosuch_cmd_zq: not found", out.getvalue())
+        self.assertNotIn("nosuch_cmd_zq", err.getvalue())
+
+    def test_external_stage_stderr_redirect_wins_when_capturing(self):
+        ex = _quiet_executor()
+        code = "import sys; sys.stderr.write('ERRTEXT')"
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            ex.run_pipeline(
+                [[sys.executable, "-c", "print(1)"], [sys.executable, "-c", code]],
+                segment_redirects=[[], [("2>", os.devnull)]],
+            )
+        self.assertNotIn("ERRTEXT", err.getvalue())
+
+    def test_unresolvable_first_stage_does_not_abort(self):
+        ex = _quiet_executor()
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()) as err:
+            ex.run_pipeline(
+                [
+                    ["no_such_command_zq"],
+                    [sys.executable, "-c", "import sys; print('n=%d' % len(sys.stdin.read()))"],
+                ]
+            )
+        self.assertEqual(ex._last_exit_code, 0)  # the last stage's status
+        self.assertIn("n=0", out.getvalue())  # it ran, reading EOF
+        self.assertIn("command not found: no_such_command_zq", err.getvalue())
+
+    def test_stage_redirect_failure_does_not_abort(self):
+        ex = _quiet_executor()
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            ex.run_pipeline(
+                [["cat"], [sys.executable, "-c", "print('ran')"]],
+                segment_redirects=[[("<", "/nonexistent_zq/in")], []],
+            )
+        self.assertEqual(ex._last_exit_code, 0)
+        self.assertIn("ran", out.getvalue())
+
+    def test_unresolvable_last_stage_still_127(self):
+        ex = _quiet_executor()
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            ex.run_pipeline([[sys.executable, "-c", "print(1)"], ["no_such_command_zq"]])
+        self.assertEqual(ex._last_exit_code, 127)
+
+    def test_classification_peek_does_not_repeat_warnings(self):
+        """Known issue (d): the chaining peek re-expanded the next stage,
+        printing its expansion warnings twice."""
+        ex = _quiet_executor()
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            ex.run_pipeline([[sys.executable, "-c", "print(1)"], ["cat", "${NOPE_ZQ:-x}"]])
+        self.assertEqual(err.getvalue().count("unsupported parameter expansion"), 1)
+
+
+@unittest.skipIf(os.name == "nt", "POSIX exec semantics")
+class TestExecFallbacks(unittest.TestCase):
+    """ENOEXEC → /bin/sh; binaries, directories and other exec failures → 126."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.d = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _script(self, name, body, mode=0o755):
+        path = os.path.join(self.d, name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body)
+        os.chmod(path, mode)
+        return path
+
+    def test_no_shebang_runs_via_sh(self):
+        path = self._script("nosheb", "echo ran-$1\n")
+        ex = _quiet_executor()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            ex.run_command([path, "x"])
+        self.assertEqual(ex._last_exit_code, 0)
+        self.assertIn("ran-x", out.getvalue())
+
+    def test_no_shebang_in_pipeline_and_background(self):
+        path = self._script("nosheb", "echo ran-$1\n")
+        ex = _quiet_executor()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            ex.run_pipeline([[path, "p"], ["cat"]])
+        self.assertIn("ran-p", out.getvalue())
+        target = os.path.join(self.d, "bg.txt")
+        with redirect_stderr(io.StringIO()):
+            ex.run_command([path, "b"], redirects=[(">", target)], background=True)
+        ex._jobs[0]["procs"][0].wait(timeout=10)
+        ex._jobs.clear()
+        with open(target, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "ran-b\n")
+
+    def test_binary_is_126(self):
+        path = os.path.join(self.d, "bin")
+        with open(path, "wb") as f:
+            f.write(b"\x00\x7fELF-not-really\n")
+        os.chmod(path, 0o755)
+        ex = _quiet_executor()
+        err = io.StringIO()
+        with redirect_stderr(err):
+            ex.run_command([path])
+        self.assertEqual(ex._last_exit_code, 126)
+        self.assertIn("cannot execute binary file", err.getvalue())
+
+    def test_permission_denied_in_pipeline_is_126_not_python_error(self):
+        path = self._script("ne", "echo hi\n", mode=0o644)
+        ex = _quiet_executor()
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            ex.run_pipeline([["echo", "x"], [path]])
+        self.assertEqual(ex._last_exit_code, 126)
+        self.assertIn("permission denied", err.getvalue())
+
+    def test_directory_command_is_126(self):
+        sub = os.path.join(self.d, "sub")
+        os.mkdir(sub)
+        ex = _quiet_executor()
+        err = io.StringIO()
+        with redirect_stderr(err):
+            ex.run_command([sub])
+        self.assertEqual(ex._last_exit_code, 126)
+        self.assertIn("is a directory", err.getvalue())
+
+    def test_missing_interpreter_is_bad_interpreter_126(self):
+        path = self._script("badinterp", "#!/nonexistent_zq/python\nprint(1)\n")
+        ex = _quiet_executor()
+        err = io.StringIO()
+        with redirect_stderr(err):
+            ex.run_command([path])
+        self.assertEqual(ex._last_exit_code, 126)
+        self.assertIn("bad interpreter", err.getvalue())
+
+
+@unittest.skipIf(os.name == "nt", "POSIX process groups")
+class TestBackgroundPipelineFailures(unittest.TestCase):
+    """A background pipeline whose later stage cannot start keeps the
+    started stages as a job (no orphan, no leaked pipe)."""
+
+    def _producer(self):
+        return [sys.executable, "-c", "import sys\nwhile True: sys.stdout.write('y' * 4096)"]
+
+    def _assert_job_finishes(self, ex, expected_tail):
+        self.assertEqual(len(ex._jobs), 1)
+        job = ex._jobs[0]
+        for p in job["procs"]:
+            p.wait(timeout=10)  # SIGPIPE: the read end was closed
+        self.assertEqual(job.get("tail_code"), expected_tail)
+        ex._jobs.clear()
+
+    def test_redirect_failure_in_later_stage(self):
+        ex = _quiet_executor()
+        with redirect_stderr(io.StringIO()):
+            ex.run_pipeline(
+                [self._producer(), ["cat"]],
+                background=True,
+                segment_redirects=[[], [(">", "/nonexistent_zq/out")]],
+            )
+        self.assertEqual(ex._last_exit_code, 1)
+        self._assert_job_finishes(ex, 1)
+
+    def test_exec_failure_in_later_stage(self):
+        with tempfile.TemporaryDirectory() as d:
+            ne = os.path.join(d, "ne")
+            with open(ne, "w", encoding="utf-8") as f:
+                f.write("echo hi\n")
+            os.chmod(ne, 0o644)
+            ex = _quiet_executor()
+            with redirect_stderr(io.StringIO()):
+                ex.run_pipeline([self._producer(), [ne]], background=True)
+            self.assertEqual(ex._last_exit_code, 126)
+            self._assert_job_finishes(ex, 126)
+
+    def test_trailing_false_sets_job_status(self):
+        from pyshell.executor import _job_returncode, _finished_state
+        ex = _quiet_executor()
+        with redirect_stderr(io.StringIO()):
+            ex.run_pipeline([[sys.executable, "-c", "pass"], ["false"]], background=True)
+        job = ex._jobs[0]
+        for p in job["procs"]:
+            p.wait(timeout=10)
+        self.assertEqual(_finished_state(_job_returncode(job)), "Exit 1")
+        ex._jobs.clear()
+
+
+class TestJobBookkeeping(unittest.TestCase):
+    """Job ids, typed command text, last-stage status, durable stop state."""
+
+    def test_job_ids_restart_when_list_empties(self):
+        from pyshell.executor import _next_free_job_id
+        self.assertEqual(_next_free_job_id([]), 1)
+        self.assertEqual(_next_free_job_id([{"id": 1}, {"id": 3}]), 4)
+        ex = _quiet_executor()
+        with redirect_stderr(io.StringIO()):
+            ex.run_command([sys.executable, "-c", "pass"], background=True)
+            ex._jobs[0]["procs"][0].wait(timeout=10)
+            ex._prune_finished_jobs()
+            ex.run_command([sys.executable, "-c", "pass"], background=True)
+        self.assertEqual(ex._jobs[0]["id"], 1)
+        ex._jobs[0]["procs"][0].wait(timeout=10)
+        ex._jobs.clear()
+
+    def test_job_cmd_is_typed_text_not_resolved_path(self):
+        ex = _quiet_executor()
+        with redirect_stderr(io.StringIO()):
+            ex.run_command(["sh", "-c", "exit 0"], background=True)
+        job = ex._jobs[0]
+        job["procs"][0].wait(timeout=10)
+        self.assertEqual(job["cmd"], "sh -c exit 0")
+        ex._jobs.clear()
+
+    def test_pipeline_job_cmd_joined_with_pipe(self):
+        ex = _quiet_executor()
+        with redirect_stderr(io.StringIO()):
+            ex.run_pipeline(
+                [["sh", "-c", "exit 0"], ["cat"]],
+                background=True,
+                segment_sources=["sh -c 'exit 0' ", " cat"],
+                segment_python=[False, False],
+            )
+        job = ex._jobs[0]
+        for p in job["procs"]:
+            p.wait(timeout=10)
+        self.assertEqual(job["cmd"], "sh -c 'exit 0' | cat")
+        ex._jobs.clear()
+
+    def test_prune_notice_uses_last_stage_status(self):
+        ex = _quiet_executor()
+        err = io.StringIO()
+        with redirect_stderr(err):
+            ex.run_pipeline(
+                [["sh", "-c", "exit 0"], ["sh", "-c", "exit 4"]], background=True
+            )
+            for p in ex._jobs[0]["procs"]:
+                p.wait(timeout=10)
+            ex._prune_finished_jobs()
+        self.assertIn("Exit 4", err.getvalue())
+
+    def test_find_job_current_and_previous(self):
+        from pyshell.executor import _find_job
+        jobs = [{"id": 1}, {"id": 2}]
+        for spec in ("%", "%%", "%+", None):
+            self.assertEqual(_find_job(jobs, spec)[0]["id"], 2)
+        self.assertEqual(_find_job(jobs, "%-")[0]["id"], 1)
+        self.assertEqual(_find_job(jobs, "%1")[0]["id"], 1)
+
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "WIFSTOPPED"), "Unix stop state")
+    def test_stop_state_is_durable_and_bg_resumes(self):
+        """Regression: once the stop status was consumed (by the foreground
+        wait), `jobs` said Running and `bg` refused the stopped job."""
+        from pyshell.executor import _job_status, _run_builtin_bg
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True
+        )
+        try:
+            os.kill(proc.pid, signal.SIGSTOP)
+            _pid, st = os.waitpid(proc.pid, os.WUNTRACED)  # consume, like the fg wait
+            self.assertTrue(os.WIFSTOPPED(st))
+            job = {"id": 1, "procs": [proc], "cmd": "sleep", "pgid": proc.pid, "stopped": True}
+            self.assertEqual(_job_status([proc], proc.pid, job), "stopped")
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(_run_builtin_bg([job], None), "ok")
+            self.assertIn("[1]+ sleep &", err.getvalue())
+            self.assertFalse(job["stopped"])
+            self.assertEqual(_job_status([proc], proc.pid, job), "running")
+        finally:
+            proc.kill()
+            proc.wait(timeout=10)
+
+
+class TestKillArgumentParsing(unittest.TestCase):
+    """kill -s / -n / -SIG; invalid specs send nothing (bash)."""
+
+    def _kill(self, args, jobs=None):
+        from pyshell.executor import _run_builtin_kill
+        codes = []
+        err = io.StringIO()
+        with unittest.mock.patch("pyshell.executor.os.kill") as mkill, redirect_stderr(err):
+            _run_builtin_kill(args, jobs or [], codes.append)
+        return mkill, codes[-1], err.getvalue()
+
+    def test_invalid_signal_sends_nothing(self):
+        for args in (["-s", "FOO", "123"], ["-FOO", "123"], ["-n", "999", "123"]):
+            mkill, code, err = self._kill(args)
+            mkill.assert_not_called()
+            self.assertEqual(code, 1)
+            self.assertIn("invalid signal specification", err)
+
+    def test_missing_option_argument(self):
+        mkill, code, err = self._kill(["-s"])
+        mkill.assert_not_called()
+        self.assertEqual(code, 1)
+        self.assertIn("option requires an argument", err)
+
+    def test_s_and_n_forms(self):
+        mkill, code, _ = self._kill(["-s", "HUP", "123"])
+        mkill.assert_called_once_with(123, signal.SIGHUP)
+        self.assertEqual(code, 0)
+        mkill, _, _ = self._kill(["-n", "9", "123"])
+        mkill.assert_called_once_with(123, 9)
+        mkill, _, _ = self._kill(["-INT", "--", "123"])
+        mkill.assert_called_once_with(123, signal.SIGINT)
+
+    def test_bad_target_skipped_others_signaled(self):
+        mkill, code, err = self._kill(["abc", "123"])
+        mkill.assert_called_once_with(123, signal.SIGTERM)
+        self.assertEqual(code, 1)
+        self.assertIn("abc: arguments must be process or job IDs", err)
+
+    def test_job_spec_targets_group(self):
+        if os.name == "nt":
+            self.skipTest("POSIX process groups")
+        job = {"id": 1, "procs": [unittest.mock.Mock(pid=4242)], "pgid": 4242}
+        mkill, code, _ = self._kill(["-s", "TERM", "%1"], jobs=[job])
+        mkill.assert_called_once_with(-4242, signal.SIGTERM)
+        self.assertEqual(code, 0)
+
+    def test_list(self):
+        from pyshell.executor import _run_builtin_kill
+        codes = []
+        out = io.StringIO()
+        with redirect_stdout(out):
+            _run_builtin_kill(["-l", "15", "TERM"], [], codes.append)
+        self.assertEqual(out.getvalue().split(), ["TERM", str(int(signal.SIGTERM))])
+        self.assertEqual(codes[-1], 0)
+
+
+class TestMkdirOptions(unittest.TestCase):
+    """mkdir -v, -m MODE, --, and combined short flags."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.d = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _mkdir(self, *args):
+        from pyshell.builtins import run_mkdir
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            ok = run_mkdir(["mkdir", *args])
+        return ok, out.getvalue(), err.getvalue()
+
+    def test_combined_parents_verbose(self):
+        target = os.path.join(self.d, "a", "b")
+        ok, out, _ = self._mkdir("-pv", target)
+        self.assertTrue(ok)
+        self.assertTrue(os.path.isdir(target))
+        self.assertIn(os.path.join(self.d, "a"), out)
+        self.assertIn(target, out)
+
+    @unittest.skipIf(os.name == "nt", "POSIX modes")
+    def test_mode_forms(self):
+        import stat as st
+        for args, name, mode in (
+            (("-m", "700"), "m1", 0o700),
+            (("-m751",), "m2", 0o751),
+            (("--mode=711",), "m3", 0o711),
+            (("-pm", "750"), "m4", 0o750),
+        ):
+            target = os.path.join(self.d, name)
+            ok, _, err = self._mkdir(*args, target)
+            self.assertTrue(ok, err)
+            self.assertEqual(st.S_IMODE(os.stat(target).st_mode), mode)
+
+    def test_double_dash_ends_options(self):
+        cwd = os.getcwd()
+        os.chdir(self.d)
+        try:
+            ok, _, err = self._mkdir("--", "-dash")
+        finally:
+            os.chdir(cwd)
+        self.assertTrue(ok, err)
+        self.assertTrue(os.path.isdir(os.path.join(self.d, "-dash")))
+
+    def test_invalid_mode_creates_nothing(self):
+        target = os.path.join(self.d, "bad")
+        ok, _, err = self._mkdir("-m", "u+x", target)
+        self.assertFalse(ok)
+        self.assertIn("invalid mode", err)
+        self.assertFalse(os.path.exists(target))
+
+    def test_parents_existing_file_still_fails(self):
+        f = os.path.join(self.d, "file")
+        open(f, "w").close()
+        ok, _, err = self._mkdir("-p", f)
+        self.assertFalse(ok)
+        self.assertIn("File exists", err)
+
+
+class TestDirectoryStackFailures(unittest.TestCase):
+    """pushd/popd change the stack and OLDPWD only after a successful cd."""
+
+    def test_pushd_missing_dir_leaves_state(self):
+        ex = _quiet_executor()
+        old = os.environ.get("OLDPWD")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            ex.run_command(["pushd", "/nonexistent_zq_dir"])
+        self.assertEqual(ex._last_exit_code, 1)
+        self.assertEqual(ex._dir_stack, [])
+        self.assertEqual(os.environ.get("OLDPWD"), old)
+        self.assertIn("pyshell: pushd: /nonexistent_zq_dir: No such file or directory", err.getvalue())
+
+    def test_popd_to_vanished_dir_keeps_entry(self):
+        ex = _quiet_executor()
+        start = os.getcwd()
+        with tempfile.TemporaryDirectory() as d:
+            gone = os.path.join(d, "gone")
+            os.mkdir(gone)
+            try:
+                ex._dir_stack.append(gone)
+                os.rmdir(gone)
+                with redirect_stderr(io.StringIO()) as err:
+                    ex.run_command(["popd"])
+                self.assertEqual(ex._last_exit_code, 1)
+                self.assertEqual(ex._dir_stack, [gone])
+                self.assertEqual(os.getcwd(), start)
+                self.assertIn("pyshell: popd:", err.getvalue())
+                self.assertNotIn("Errno", err.getvalue())
+            finally:
+                os.chdir(start)

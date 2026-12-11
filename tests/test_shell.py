@@ -920,7 +920,14 @@ class TestOddQuoteLines(unittest.TestCase):
 
     def test_line_complete_with_command_quote(self):
         shell = Shell()
-        self.assertTrue(shell._line_complete("echo \"unclosed"))
+        # A stray mid-word quote is an argument: the line is complete.
+        self.assertTrue(shell._line_complete("echo don't"))
+        self.assertTrue(shell._line_complete("echo 5\" monitor"))
+        # A quote opened at a word start continues the line until it closes
+        # (bash): `python3 -c "` + code lines + `"` is one command.
+        self.assertFalse(shell._line_complete("echo \"unclosed"))
+        self.assertFalse(shell._line_complete('python3 -c "'))
+        self.assertTrue(shell._line_complete('python3 -c "\nprint(1)\n"'))
         self.assertFalse(shell._line_complete("print("))
         self.assertFalse(shell._line_complete("x = 'abc"))
 
@@ -2186,12 +2193,15 @@ class TestBashKeywordDiagnostic(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("bash control-flow syntax isn't supported", err)
 
-    def test_short_circuit_skips_without_diagnostic(self):
-        # bash semantics: `false && ...` never runs the right side, so the
-        # keyword is never reached and the line is not diagnosed.
-        out, code, err = self._run("false && if true")
-        self.assertEqual(code, 1)
-        self.assertNotIn("bash control-flow", err)
+    def test_keyword_in_chain_is_diagnosed_before_running(self):
+        # bash parses before it runs: `false && if true` and `echo a && done`
+        # are syntax errors and nothing executes — even a short-circuited
+        # right side is diagnosed (the old "skip" premise was not bash).
+        for line in ("false && if true", "echo a && done"):
+            out, code, err = self._run(line)
+            self.assertEqual(code, 1)
+            self.assertIn("bash control-flow", err)
+            self.assertEqual(out.strip(), "")
 
     def test_keyword_as_argument_is_not_diagnosed(self):
         out, code, err = self._run("echo if then fi")
@@ -2278,3 +2288,397 @@ class TestErrorReportingContract(unittest.TestCase):
         out, code, err = self._run("false")
         self.assertEqual(code, 1)
         self.assertEqual(err, "")  # $? is the report; no error text
+
+
+def _run_pyshell_script(text: str, cwd: str | None = None, env: dict | None = None):
+    """Run text as a pyshell script in a real child process: (out, err, rc).
+
+    End-to-end: exercises the same path a user's script takes, including
+    child processes writing straight to the inherited fds.
+    """
+    import subprocess
+    import sys as _sys
+
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, "script.psh")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        argv = [_sys.executable]
+        if _sys.version_info >= (3, 11):
+            argv.append("-P")
+        argv += ["-m", "pyshell", "--no-rc", path]
+        proc = subprocess.run(
+            argv, cwd=cwd or td, capture_output=True, text=True, timeout=60,
+            env=env,
+        )
+    return proc.stdout, proc.stderr, proc.returncode
+
+
+@unittest.skipIf(os.name == "nt", "POSIX shell tools")
+class TestAuditPythonPath20261211(unittest.TestCase):
+    """Regressions (2026-12-11 audit): Python blocks, continuations, dispatch."""
+
+    def test_if_else_try_except_finally_in_script(self):
+        out, err, rc = _run_pyshell_script(
+            "x = 0\n"
+            "if x:\n    print('then')\nelif x == 1:\n    print('elif')\nelse:\n    print('else-ok')\n"
+            "try:\n    1/0\nexcept ZeroDivisionError:\n    print('caught')\nfinally:\n    print('fin')\n"
+            "for i in range(1):\n    pass\nelse:\n    print('for-else')\n"
+        )
+        self.assertEqual(out.split(), ["else-ok", "caught", "fin", "for-else"], err)
+        self.assertEqual(rc, 0)
+
+    def test_decorator_comment_and_column0_string_in_script(self):
+        out, err, rc = _run_pyshell_script(
+            "def deco(f):\n    return lambda: 'decorated'\n"
+            "@deco\ndef g():\n    return 'plain'\nprint(g())\n"
+            "def h():\n    a = 1\n# column-0 comment inside the body\n    return a + 1\nprint(h())\n"
+            'def q():\n    sql = """\nSELECT 1\n\nFROM t"""\n    return sql\nprint(repr(q()))\n'
+        )
+        self.assertEqual(
+            out.splitlines(), ["decorated", "2", repr("\nSELECT 1\n\nFROM t")], err
+        )
+
+    def test_repl_else_clause_and_decorator_join_their_blocks(self):
+        shell = Shell()
+        entries = ["if x:", "    print(1)", "else:", "    print(2)", ""]
+        with unittest.mock.patch.object(shell, "_read_editable", side_effect=entries):
+            self.assertEqual(shell._read_line(), "if x:\n    print(1)\nelse:\n    print(2)")
+        entries = ["@deco", "def f():", "    return 1", ""]
+        with unittest.mock.patch.object(shell, "_read_editable", side_effect=entries):
+            self.assertEqual(shell._read_line(), "@deco\ndef f():\n    return 1")
+        # A dedented statement still ends the block and is pushed back.
+        entries = ["if x:", "    print(1)", "print(3)"]
+        with unittest.mock.patch.object(shell, "_read_editable", side_effect=entries):
+            self.assertEqual(shell._read_line(), "if x:\n    print(1)")
+            self.assertEqual(shell._read_line(), "print(3)")
+
+    def test_backslash_continuation_follows_python(self):
+        out, err, rc = _run_pyshell_script(
+            "v = 1 \\\n+ 2\nprint(v)\n"
+            "t = 3 \\\n        * 4\nprint(t)\n"
+            # Newline reading when the Python joining would not parse.
+            "p = 1 \\\nw = 2\nprint(p, w)\n"
+        )
+        self.assertEqual(out.splitlines(), ["3", "12", "1 2"], err)
+
+    def test_shell_continuation_and_comment_backslash(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "data"), "w") as f:
+                f.write("d\n")
+            out, err, rc = _run_pyshell_script(
+                "cp data \\\n    data3\ncat data3\n"
+                "# a Windows path C:\\out\\\necho visible1\n"
+                "echo a   # note \\\necho visible2\n",
+                cwd=td,
+            )
+        self.assertEqual(out.splitlines(), ["d", "visible1", "a", "visible2"], err)
+
+    def test_multiline_quoted_command_argument(self):
+        import sys as _sys
+        out, err, rc = _run_pyshell_script(
+            f'{_sys.executable} -c "\nimport sys; print(\'child\', sys.argv)\n"\necho after\n'
+        )
+        self.assertEqual(out.splitlines(), ["child ['-c']", "after"], err)
+
+    def test_pipe_and_escaped_quote_stay_python(self):
+        out, err, rc = _run_pyshell_script(
+            "def merge(a, b):\n    return a | b\nprint(sorted(merge({1}, {2})))\n"
+            "s = 'it\\'s | x'\nprint(s)\n"
+            "if 1 | 2:\n    print('or-ok')\n"
+        )
+        self.assertEqual(out.splitlines(), ["[1, 2]", "it's | x", "or-ok"], err)
+
+    def test_python_statements_beat_same_named_commands(self):
+        shell = Shell()
+        for line in ("id = 5", "file = 'x'", "import os", "pass", "x = a | b"):
+            self.assertTrue(shell._wants_python(line), line)
+        self.assertFalse(shell._wants_python("ls -la"))
+        self.assertFalse(shell._wants_python("ls | wc"))
+
+    def test_paren_lines_python_vs_subshell(self):
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        self.assertEqual(shell._eval("(1 + 2) * 3"), 9)
+        shell._eval("zzq_p = 41")
+        self.assertEqual(shell._eval("(zzq_p + 1)"), 42)
+        shell._eval("(zzq_a, zzq_b) = 1, 2")
+        self.assertEqual(shell.executor._get_namespace()["zzq_b"], 2)
+        self.assertEqual(shell._eval("(zzq_w := 3)"), 3)
+        out, code = shell._run_and_capture("(cd / && pwd); echo after")
+        self.assertEqual(out.split(), ["/", "after"])
+        out, code = shell._run_and_capture("(false) || echo or-ran")
+        self.assertEqual(out.strip(), "or-ran")
+
+    def test_tilde_word_is_python_invert(self):
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        shell._eval("zzq_t = 5")
+        self.assertEqual(shell._eval("~zzq_t"), -6)
+        self.assertTrue(_path_like("~"))
+        self.assertTrue(_path_like("~/x"))
+
+    def test_glued_redirect_runs_as_command(self):
+        with tempfile.TemporaryDirectory() as td:
+            out, err, rc = _run_pyshell_script("pwd>out1\ncat<out1\n", cwd=td)
+        self.assertEqual(os.path.realpath(out.strip()), os.path.realpath(td), err)
+
+    def test_operators_inside_parentheses_in_lists(self):
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        out, code = shell._run_and_capture("echo s; print(5 & 3)")
+        self.assertEqual(out.split(), ["s", "1"])
+        out, code = shell._run_and_capture("echo s && print(6 & 3)")
+        self.assertEqual(out.split(), ["s", "2"])
+
+    def test_raising_segment_in_chain_counts_as_failure(self):
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out, code = shell._run_and_capture("print(1/0) || echo fallback")
+        self.assertEqual(out.strip(), "fallback")
+        self.assertIn("division by zero", err.getvalue())
+
+    def test_sys_exit_message(self):
+        out, err, rc = _run_pyshell_script("import sys\nsys.exit('fatal: bad')\necho no\n")
+        self.assertEqual((out, rc), ("", 1))
+        self.assertIn("fatal: bad", err)
+        err_io = io.StringIO()
+        with unittest.mock.patch("sys.argv", ["pyshell", "-c", "import sys; sys.exit('m2')"]):
+            with redirect_stderr(err_io):
+                self.assertEqual(main(), 1)
+        self.assertIn("m2", err_io.getvalue())
+
+
+@unittest.skipIf(os.name == "nt", "forked substitution is POSIX-only")
+class TestAuditSubstitution20261211(unittest.TestCase):
+    """Regressions (2026-12-11 audit): command substitution and assignment."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+
+    def ns(self):
+        return self.shell.executor._get_namespace()
+
+    def test_substitution_in_comment_never_runs(self):
+        with tempfile.TemporaryDirectory() as td:
+            marker = os.path.join(td, "ran")
+            out, code = self.shell._run_and_capture(f"echo hi # $(touch {marker}) `touch {marker}`")
+            self.assertEqual(out.strip(), "hi")
+            self.assertFalse(os.path.exists(marker))
+
+    def test_adjacent_substitutions_bind_as_one_value(self):
+        with tempfile.TemporaryDirectory() as td:
+            marker = os.path.join(td, "pwned")
+            self.shell._eval(f'zzq_l=$(echo first)$(echo "second touch {marker}")')
+            self.assertFalse(os.path.exists(marker))
+            self.assertEqual(self.ns()["zzq_l"], f"firstsecond touch {marker}")
+        self.shell._eval("zzq_x=$(echo a b)$(echo c d)")
+        self.assertEqual(self.ns()["zzq_x"], "a bc d")
+
+    def test_assignment_keeps_other_expansions_in_the_word(self):
+        home = os.path.expanduser("~")
+        self.shell._eval("zzq_h=$HOME/$(echo sub)")
+        self.assertEqual(self.ns()["zzq_h"], os.environ["HOME"] + "/sub")
+        self.shell._eval("zzq_t=~/$(echo sub)")
+        self.assertEqual(self.ns()["zzq_t"], home + "/sub")
+
+    def test_assignment_status_is_the_substitutions(self):
+        self.shell._eval("zzq_f=$(false)")
+        self.assertEqual(self.shell.executor._last_exit_code, 1)
+        self.shell._eval("zzq_f=$(true)")
+        self.assertEqual(self.shell.executor._last_exit_code, 0)
+        out, code = self.shell._run_and_capture("$(false) && echo yes")
+        self.assertEqual((out, code), ("", 1))
+        with tempfile.TemporaryDirectory() as td:
+            self.shell._eval(f"> {td}/f$(false)")
+            self.assertEqual(self.shell.executor._last_exit_code, 1)
+            self.assertTrue(os.path.exists(os.path.join(td, "f")))
+
+    def test_prefix_assignment_does_not_affect_own_arguments(self):
+        os.environ.pop("ZZQ_PFX", None)
+        out, code = self.shell._run_and_capture('ZZQ_PFX=bar echo "[$ZZQ_PFX]"')
+        self.assertEqual(out.strip(), "[]")
+        out, code = self.shell._run_and_capture("ZZQ_PFX=bar sh -c 'echo $ZZQ_PFX'")
+        self.assertEqual(out.strip(), "bar")
+
+    def test_substituted_text_is_never_reread_as_python(self):
+        self.shell._eval("zzq_r = 1")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.shell._eval("true; $(echo zzq_r = 7)")
+        self.assertEqual(self.ns()["zzq_r"], 1)
+        self.assertIn("command not found", err.getvalue())
+
+    def test_substitution_runs_at_its_segments_turn(self):
+        start = os.getcwd()
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "dzz"))
+            try:
+                os.chdir(td)
+                out, code = self.shell._run_and_capture("cd dzz; echo $(basename $(pwd))")
+                self.assertEqual(out.strip(), "dzz")
+            finally:
+                os.chdir(start)
+
+    def test_arithmetic_sees_shell_variables(self):
+        self.shell._eval("zzq_n=$(echo 4)")
+        out, code = self.shell._run_and_capture(
+            "echo $((zzq_n + 1)) $(( $zzq_n * 2 )) $((zzq_unset_q + 1)) $((7 // 2)) $((3 > 2))"
+        )
+        self.assertEqual(out.split(), ["5", "8", "1", "3", "1"])
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out, code = self.shell._run_and_capture("echo [$((1 +))]")
+        self.assertEqual(out.strip(), "[]")
+        self.assertIn("arithmetic", err.getvalue())
+
+    def test_backticks_process_backslashes(self):
+        out, code = self.shell._run_and_capture("echo `echo \\$HOME`")
+        self.assertEqual(out.strip(), os.environ["HOME"])
+
+    def test_substituted_assignment_text_is_a_command_word(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.shell._eval("$(echo ZZQ_S=1) true")
+        self.assertEqual(self.shell.executor._last_exit_code, 127)
+        self.assertNotIn("ZZQ_S", self.ns())
+        with redirect_stderr(io.StringIO()):
+            self.shell._eval("'ZZQ_S'=1 true")
+        self.assertEqual(self.shell.executor._last_exit_code, 127)
+
+    def test_word_splitting_outside_assignments(self):
+        out, code = self.shell._run_and_capture("printf '[%s]\\n' V=$(echo a b)")
+        self.assertEqual(out.split(), ["[V=a]", "[b]"])
+
+    def test_negation(self):
+        self.shell._eval("! false")
+        self.assertEqual(self.shell.executor._last_exit_code, 0)
+        self.shell._eval("! true")
+        self.assertEqual(self.shell.executor._last_exit_code, 1)
+
+    def test_no_bogus_job_notice_from_substitution(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.shell.executor.run_command(["sleep", "3"], background=True)
+            try:
+                out, code = self.shell._run_and_capture("echo hi")
+                self.assertEqual(out.strip(), "hi")
+            finally:
+                for j in self.shell.executor._jobs:
+                    for p in j.get("procs", []):
+                        p.kill()
+                        p.wait()
+        self.assertNotIn("Done", err.getvalue())
+
+
+@unittest.skipIf(os.name == "nt", "POSIX shell tools")
+class TestAuditShellVariables20261211(unittest.TestCase):
+    """Regressions (2026-12-11 audit): exported names, export builtin."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+        self.names = ["ZZQ_EXP", "ZZQ_LOCAL", "ZZQ_NEW", "zzq_sv"]
+        for n in self.names:
+            os.environ.pop(n, None)
+
+    def tearDown(self):
+        for n in self.names:
+            os.environ.pop(n, None)
+
+    def test_assigning_an_exported_name_updates_the_environment(self):
+        os.environ["ZZQ_EXP"] = "old"
+        self.shell._eval("ZZQ_EXP=$(echo new):$ZZQ_EXP")
+        self.assertEqual(os.environ["ZZQ_EXP"], "new:old")
+        out, code = self.shell._run_and_capture("sh -c 'echo $ZZQ_EXP'")
+        self.assertEqual(out.strip(), "new:old")
+
+    def test_unexported_assignment_stays_a_shell_variable(self):
+        self.shell._eval("ZZQ_LOCAL=$(echo v)")
+        self.assertNotIn("ZZQ_LOCAL", os.environ)
+        self.assertEqual(self.shell.executor._get_namespace()["ZZQ_LOCAL"], "v")
+
+    def test_export_forms(self):
+        self.shell._eval("export ZZQ_NEW=$(echo a b)")
+        self.assertEqual(os.environ["ZZQ_NEW"], "a b")
+        self.shell._eval("zzq_sv=$(echo hi)")
+        self.shell._eval("export zzq_sv")
+        out, code = self.shell._run_and_capture("sh -c 'echo $zzq_sv'")
+        self.assertEqual(out.strip(), "hi")
+        self.shell._eval("export -n zzq_sv")
+        self.assertNotIn("zzq_sv", os.environ)
+        self.assertEqual(self.shell.executor._get_namespace()["zzq_sv"], "hi")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.shell._eval("export 1bad")
+        self.assertEqual(self.shell.executor._last_exit_code, 1)
+        self.assertIn("not a valid identifier", err.getvalue())
+        out, code = self.shell._run_and_capture("export | grep ZZQ_NEW")
+        self.assertEqual(out.strip(), 'declare -x ZZQ_NEW="a b"')
+
+
+class TestAuditMisc20261211(unittest.TestCase):
+    """Regressions (2026-12-11 audit): history, script API, source, &>."""
+
+    def test_history_survives_bad_bytes_and_nul(self):
+        with tempfile.TemporaryDirectory() as td:
+            hist = os.path.join(td, ".pyshell_history")
+            with open(hist, "wb") as f:
+                f.write(b"echo caf\xe9\necho a\\\\0b\n")
+            with unittest.mock.patch.dict(os.environ, {"HOME": td}):
+                s = Shell()
+                s._load_history()
+                self.assertEqual(s._history[1], "echo a\\0b")
+                s._history.append("nul\x00here")
+                s._history.append("lone\ud800")
+                s._save_history()
+                t = Shell()
+                t._load_history()
+                self.assertEqual(t._history[:3], s._history[:3])
+                self.assertEqual(len(t._history), 4)
+            with open(hist, "rb") as f:
+                self.assertTrue(f.read().startswith(b"echo caf\xe9\n"))
+
+    def test_shell_cd_path_is_literal(self):
+        shell = Shell()
+        shell.executor.set_exit_callback(lambda code: None)
+        start = os.getcwd()
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "d$x"))
+            try:
+                os.chdir(td)
+                from pyshell.shell import ShellHelper
+                ShellHelper(shell).cd("d$x")
+                self.assertEqual(os.path.basename(os.getcwd()), "d$x")
+            finally:
+                os.chdir(start)
+
+    def test_source_arguments_become_sys_argv(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "s.psh")
+            with open(path, "w") as f:
+                f.write("import sys\nzzq_args = sys.argv[1:]\n")
+            shell = Shell()
+            shell.executor.set_exit_callback(lambda code: None)
+            shell.executor.set_source_callback(shell._run_file_in_current_shell)
+            import sys as _sys
+            before = list(_sys.argv)
+            shell._eval(f"source {path} a b")
+            self.assertEqual(shell.executor._get_namespace()["zzq_args"], ["a", "b"])
+            self.assertEqual(_sys.argv, before)
+
+    @unittest.skipIf(os.name == "nt", "POSIX ls")
+    def test_ampersand_greater_end_to_end(self):
+        with tempfile.TemporaryDirectory() as td:
+            out, err, rc = _run_pyshell_script(
+                "ls /nonexist_zzq &> out\necho rc=$?\ncat out\necho a >& out2\ncat out2\n",
+                cwd=td,
+            )
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "rc=1", err)
+        self.assertIn("nonexist_zzq", lines[1])
+        self.assertEqual(lines[2], "a")
+        self.assertNotIn("[1]", err)

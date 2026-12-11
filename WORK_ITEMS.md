@@ -24,7 +24,7 @@ Triaged under the **Python-first** philosophy (docs/DESIGN.md §1.1): a bash con
 ## Shell conveniences
 
 4. **`read` builtin** – Read a line from stdin into a variable (for scripts). *Kept (Medium, 2026-12 triage): interactive-script convenience; the help text should point at Python's `input()` as the Python-first path.*
-5. **`export` builtin** – Export a variable into the environment for child processes from shell syntax. *(Environment mutations made from Python (`os.environ[...]`) are already visible to `$VAR` expansion and child processes; `export` would add the shell-syntax side.)* *Kept (Medium, 2026-12): the shell-syntax pair to Python's `os.environ[...]`. Shell-side assignment landed 2026-12 (bare `X=$(cmd)`/`X=$Y` store namespace shell variables; `FOO=bar cmd` is a per-command prefix) — `export` is the missing persist half: it would promote a shell variable into child environments.*
+5. ~~**`export` builtin**~~ – *(Done 2026-12-11: `export NAME=value` / `export NAME` / `export -n NAME` / bare `export` listing as `declare -x`; assigning a name that is already exported (`PATH=$PATH:/x`) updates the environment too, so shell syntax and `os.environ` agree.)*
 6. ~~**`exec` builtin** – Replace shell with command.~~ *(Closed 2026-12: out of scope under Python-first — a bash-scripting idiom; `os.execv*` is available from the namespace for the rare case it is needed. Fails the admission test (DESIGN.md §1.1 rule 2).)*
 7. ~~**Sequential commands (`;`)** – `cmd1; cmd2`.~~ *(Done: `;` is a tokenizer operator; `_eval_command_list` runs segments in order, each with its own redirects/background; the exit code is the last segment's. A bare `&` also separates lists — `cmd1 & cmd2` backgrounds the first segment.)*
 
@@ -67,8 +67,8 @@ Triaged under the **Python-first** philosophy (docs/DESIGN.md §1.1): a bash con
 | #  | Item | Priority |
 |----|------|----------|
 | 4  | `read` builtin | Medium |
-| 5  | `export` builtin | Medium |
 | 11 | Pipeline subshell semantics | Medium (isolation fix) |
 | 1  | Heredoc | Low (downgraded 2026-12) |
 | 16 | History file format docs | Low |
+| 5 | `export` builtin | Done 2026-12-11 |
 | 6, 7, 12–15, 17 | Closed 2026-12 under Python-first triage (rationale inline) | — |

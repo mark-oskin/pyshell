@@ -5,6 +5,7 @@ make_builtins() for the Python namespace, and run_builtin_command() for
 shell-invoked builtins. BUILTIN_HELP and EXTENDED_HELP drive the help command.
 """
 
+import errno
 import os
 import subprocess
 import sys
@@ -38,6 +39,7 @@ BUILTIN_HELP: dict[str, str] = {
     "dirs": "Print the directory stack (cwd and pushd stack).",
     "env": "Print environment variables.",
     "exit": "Exit the shell with an optional code.",
+    "export": "Export variables to child processes. export NAME=value, export NAME, export -n NAME, export (list). Python: os.environ[NAME] = value",
     "fg": "Bring a background job to the foreground.",
     "help": "List builtins or show help for a builtin. help [topic]",
     "history": "Show command history.",
@@ -62,7 +64,10 @@ if os.name == "nt":
 
 BUILTIN_HELP["true"] = "Do nothing; exit with code 0."
 BUILTIN_HELP["false"] = "Do nothing; exit with code 1."
-BUILTIN_HELP["mkdir"] = "Create directory. mkdir [-p] path... (creates parents with -p)."
+BUILTIN_HELP["mkdir"] = (
+    "Create directory. mkdir [-p] [-v] [-m MODE] [--] path... "
+    "(-p: parents, -v: verbose, -m: octal mode)."
+)
 BUILTIN_HELP["kill"] = "Send signal to process or job. kill [-signal] pid | %jobid [...]. Default: SIGTERM."
 
 # Extended help for documentation topics (help('prompt'), help('quoting'), help('multiline'), help('windows'))
@@ -163,30 +168,101 @@ Examples:
 }
 
 
+def _parse_mkdir_mode(spec: str) -> int | None:
+    """An octal mode for ``mkdir -m`` (e.g. 755, 0700); None if not octal."""
+    try:
+        mode = int(spec, 8)
+    except ValueError:
+        return None
+    return mode if 0 <= mode <= 0o7777 else None
+
+
+def _mkdir_announce(path: str) -> None:
+    """``mkdir -v`` output in the platform mkdir's own format."""
+    if sys.platform.startswith("linux") or os.name == "nt":
+        print(f"mkdir: created directory '{path}'")  # GNU coreutils
+    else:
+        print(path)  # BSD / macOS
+
+
 def run_mkdir(argv: list[str]) -> bool:
-    """Create directories; -p/--parents creates parent dirs.
+    """Create directories (built in on every platform).
+
+    Options (the common GNU/BSD subset): -p/--parents creates missing
+    parents and accepts an existing directory; -v/--verbose prints each
+    directory created; -m MODE/--mode=MODE gives the new directory an octal
+    MODE exactly (not masked by the umask; with -p only the last component
+    gets it, like mkdir); ``--`` ends the options. Short flags combine
+    (-pv, -pm 755, -m755).
 
     Args:
-        argv: [ "mkdir", "-p"?, path, ... ].
+        argv: [ "mkdir", options..., path, ... ].
 
     Returns:
-        True if all directories were created or already existed; False on
-        error (unknown option or missing operand, reported on stderr).
+        True if all directories were created or already existed (-p); False
+        on error (unknown option, bad mode, missing operand, or a directory
+        that could not be created — all reported on stderr).
     """
     args = argv[1:]
     parents = False
-    paths = []
+    verbose = False
+    mode: int | None = None
+    paths: list[str] = []
+
+    def set_mode(spec: str | None) -> bool:
+        nonlocal mode
+        if spec is None:
+            print("mkdir: option requires an argument -- m", file=sys.stderr)
+            return False
+        parsed = _parse_mkdir_mode(spec)
+        if parsed is None:
+            print(f"mkdir: invalid mode: {spec}", file=sys.stderr)
+            return False
+        mode = parsed
+        return True
+
     i = 0
+    options_done = False
     while i < len(args):
         a = args[i]
-        if a in ("-p", "--parents"):
+        i += 1
+        if options_done or not a.startswith("-") or a == "-":
+            paths.append(a)
+        elif a == "--":
+            options_done = True
+        elif a == "--parents":
             parents = True
-        elif a.startswith("-"):
+        elif a == "--verbose":
+            verbose = True
+        elif a.startswith("--mode="):
+            if not set_mode(a[len("--mode="):]):
+                return False
+        elif a == "--mode":
+            spec = args[i] if i < len(args) else None
+            i += 1
+            if not set_mode(spec):
+                return False
+        elif a.startswith("--"):
             print(f"mkdir: unrecognized option: {a}", file=sys.stderr)
             return False
         else:
-            paths.append(a)
-        i += 1
+            for j, c in enumerate(a[1:], start=1):
+                if c == "p":
+                    parents = True
+                elif c == "v":
+                    verbose = True
+                elif c == "m":
+                    # The mode is the rest of the cluster or the next word.
+                    spec = a[j + 1:]
+                    if not spec:
+                        spec = args[i] if i < len(args) else None
+                        i += 1
+                    if not set_mode(spec):
+                        return False
+                    break
+                else:
+                    print(f"mkdir: unrecognized option: {a}", file=sys.stderr)
+                    return False
     if not paths:
         print("mkdir: missing operand", file=sys.stderr)
         return False
@@ -195,9 +271,12 @@ def run_mkdir(argv: list[str]) -> bool:
         path = os.path.expanduser(path)
         try:
             if parents:
-                os.makedirs(path, exist_ok=True)
+                created = _mkdir_parents(path)
             else:
                 os.mkdir(path)
+                created = [path]
+            if mode is not None and created and created[-1] == path:
+                os.chmod(path, mode)
         except OSError as e:
             # bash-style: plain strerror, not the raw errno repr
             # (bash: mkdir: cannot create directory 'md': File exists).
@@ -206,7 +285,42 @@ def run_mkdir(argv: list[str]) -> bool:
                 file=sys.stderr,
             )
             ok = False
+            continue
+        if verbose:
+            for p in created:
+                _mkdir_announce(p)
     return ok
+
+
+def _mkdir_parents(path: str) -> list[str]:
+    """``mkdir -p``: create path and its missing parents; return the
+    directories created, outermost first (empty when path already is a
+    directory). An existing non-directory raises FileExistsError."""
+    norm = path.rstrip("/" + (os.path.altsep or "")) or path
+    if os.path.isdir(norm):
+        return []
+    missing: list[str] = []
+    cur = norm
+    while cur and not os.path.exists(cur):
+        missing.append(cur)
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    if not missing:
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), path)
+    created: list[str] = []
+    for d in reversed(missing):
+        try:
+            os.mkdir(d)
+        except FileExistsError:
+            if not os.path.isdir(d):
+                raise
+            continue  # created concurrently
+        created.append(d)
+    if created and created[-1] == norm:
+        created[-1] = path  # report the operand as typed
+    return created
 
 
 def run_cat(argv: list[str]) -> tuple[str, int]:

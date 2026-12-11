@@ -230,3 +230,43 @@ class TestEmptyQuotedWord(unittest.TestCase):
 
     def test_bare_whitespace_is_not_a_word(self):
         self.assertEqual(tokenize("   "), [])
+
+class TestAuditFixes20261211(unittest.TestCase):
+    """Regressions from the 2026-12-11 audit (tokenizer layer)."""
+
+    def test_per_character_quote_context(self):
+        # Mixed quoting: each character keeps its own context, so expansion
+        # can expand the unquoted $HOME in 'user='$HOME.
+        (w,) = tokenize("'user='$HOME")
+        self.assertEqual(w, "user=$HOME")
+        self.assertEqual(w.esc, "sssss" + "nnnnn")
+        (w,) = tokenize('"$d"/x\\*')
+        self.assertEqual(w.esc, "dd" + "nn" + "l")
+
+    def test_direct_word_quote_marks_every_character(self):
+        self.assertEqual(Word("ab", "'").esc, "ss")
+        self.assertEqual(Word("ab", '"').esc, "dd")
+
+    def test_substitution_is_opaque_word_content(self):
+        # Operators and quotes inside $( ) / backticks belong to the
+        # substituted command, not to this line.
+        self.assertEqual(tokenize("echo $(a | b; c) x"), ["echo", "$(a | b; c)", "x"])
+        self.assertEqual(tokenize("echo `a | b` x"), ["echo", "`a | b`", "x"])
+        self.assertEqual(tokenize('echo "$(echo "a|b")"'), ["echo", '$(echo "a|b")'])
+
+    def test_backslash_newline_after_space_adds_no_argument(self):
+        self.assertEqual(tokenize("cp data \\\n    data3"), ["cp", "data", "data3"])
+        self.assertEqual(tokenize('echo "x\\\ny"'), ["echo", "xy"])
+
+    def test_ansi_c_quoting(self):
+        (w,) = tokenize("$'a\\tb\\n\\x41\\'q'")
+        self.assertEqual(w, "a\tb\nA'q")
+        self.assertEqual(w.quote, "'")
+
+    def test_ampersand_greater_is_a_redirect_operator(self):
+        self.assertEqual(tokenize("ls x &> out"), ["ls", "x", "&>", "out"])
+        self.assertEqual(tokenize("ls x &>>out"), ["ls", "x", "&>>", "out"])
+        self.assertEqual(tokenize("ls x & echo"), ["ls", "x", "&", "echo"])
+
+    def test_backtick_pipe_is_not_top_level(self):
+        self.assertFalse(has_top_level_shell_op("echo `a | b`"))

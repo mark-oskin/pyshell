@@ -529,3 +529,42 @@ class TestBareDupRedirect(unittest.TestCase):
         argv, redirects, _ = parse_redirects('cmd ">&2"')
         self.assertEqual([str(w) for w in argv], ["cmd", ">&2"])
         self.assertEqual(redirects, [])
+
+
+class TestAuditFixes20261211(unittest.TestCase):
+    """Regressions from the 2026-12-11 audit (splitters and redirects)."""
+
+    def test_substitutions_are_opaque_to_splitters(self):
+        self.assertEqual(
+            split_command_list("echo $(a; b) & echo `c; d`"),
+            [("echo $(a; b)", "&"), ("echo `c; d`", None)],
+        )
+        self.assertEqual(split_conditional("x=$(a && b) || c"),
+                         [("x=$(a && b)", "||"), ("c", None)])
+        self.assertEqual(_split_pipeline('echo "$(a | b)" | cat'),
+                         ['echo "$(a | b)"', "cat"])
+        self.assertFalse(has_conditional("echo $(a && b)"))
+
+    def test_operators_inside_parentheses_do_not_split(self):
+        # `echo s; print(5 & 3)` — the & is Python's, inside the call.
+        self.assertEqual(split_command_list("echo s; print(5 & 3)"),
+                         [("echo s", ";"), ("print(5 & 3)", None)])
+        # A subshell group keeps its own && (bash).
+        self.assertEqual(split_conditional("(cd d && make) || echo no"),
+                         [("(cd d && make)", "||"), ("echo no", None)])
+        self.assertEqual(split_command_list("(sleep 1 &); echo x"),
+                         [("(sleep 1 &)", ";"), ("echo x", None)])
+
+    def test_ampersand_greater_is_not_a_list_terminator(self):
+        self.assertEqual(split_command_list("ls x &>out"), [("ls x &>out", None)])
+
+    def test_ampersand_greater_redirects_both_streams(self):
+        argv, redirects, bg = parse_redirects("ls x &> out")
+        self.assertEqual(argv, ["ls", "x"])
+        self.assertEqual(redirects, [(">", "out"), ("2>&1", None)])
+        self.assertFalse(bg)
+        _argv, redirects, _bg = parse_redirects("ls x &>> out")
+        self.assertEqual(redirects, [(">>", "out"), ("2>&1", None)])
+        _argv, redirects, _bg = parse_redirects("echo a >& out")
+        self.assertEqual(redirects, [(">", "out"), ("2>&1", None)])
+        self.assertTrue(has_unquoted_redirect_or_background("ls &>f"))

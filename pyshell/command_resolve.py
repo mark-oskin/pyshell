@@ -153,8 +153,12 @@ _lookup_cache: dict[tuple[str, str], str] = {}
 def lookup_command(name: str, *, path_env: str | None = None) -> str | None:
     """Return the path shown by ``which`` / ``type`` for ``name``.
 
-    Successful lookups are cached (keyed by name and PATH); misses are not
-    cached, so a command that appears later in the session still resolves.
+    Successful PATH lookups are cached (keyed by name and PATH) and
+    re-validated on every hit: a cached file that has disappeared is
+    dropped and looked up again, so ``type``/``which`` never report a
+    deleted command. Misses are not cached, so a command that appears later
+    in the session still resolves. Path-qualified names (``./prog``) are
+    never cached — they are relative to the current directory.
 
     Args:
         name: Command name.
@@ -164,10 +168,16 @@ def lookup_command(name: str, *, path_env: str | None = None) -> str | None:
         Resolved script path, or None if not found.
     """
     path_env = path_env if path_env is not None else os.environ.get("PATH", "")
+    qualified = os.path.isabs(name) or os.path.sep in name or bool(
+        os.path.altsep and os.path.altsep in name
+    )
     key = (name, path_env)
-    cached = _lookup_cache.get(key)
-    if cached is not None:
-        return cached
+    if not qualified:
+        cached = _lookup_cache.get(key)
+        if cached is not None:
+            if os.path.isfile(cached):
+                return cached
+            del _lookup_cache[key]  # stale: the file is gone
     resolved = resolve_command_argv([name], path_env=path_env)
     if resolved is None:
         return None
@@ -175,5 +185,6 @@ def lookup_command(name: str, *, path_env: str | None = None) -> str | None:
         result = resolved[1]
     else:
         result = resolved[0]
-    _lookup_cache[key] = result
+    if not qualified:
+        _lookup_cache[key] = result
     return result

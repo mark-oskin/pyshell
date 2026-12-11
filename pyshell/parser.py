@@ -26,6 +26,7 @@ from pyshell.tokenizer import (
     is_comment_at,
     is_operator,
     is_plain_word,
+    subst_span_end,
     tokenize,
 )
 
@@ -220,6 +221,7 @@ def has_unquoted_redirect_or_background(line: str) -> bool:
         t = str(w)
         if (
             t in REDIRECT_OPS
+            or t in ("&>", "&>>")
             or BARE_DUP_RE.match(t)
             or FD_REDIRECT_RE.match(t)
             or FD_DUP_RE.match(t)
@@ -247,6 +249,7 @@ def _split_pipeline(line: str) -> list[str]:
     segments: list[str] = []
     current: list[str] = []
     quote: str | None = None
+    depth = 0  # unquoted ( ) nesting: operators inside a group never split
     i = 0
     n = len(line)
     while i < n:
@@ -256,6 +259,12 @@ def _split_pipeline(line: str) -> list[str]:
                 current.append(line[i : i + 2])
                 i += 2
                 continue
+            if quote == '"' and c in "$`":
+                end = subst_span_end(line, i)
+                if end != -1:
+                    current.append(line[i:end])
+                    i = end
+                    continue
             if c == quote:
                 current.append(c)
                 quote = None
@@ -273,9 +282,19 @@ def _split_pipeline(line: str) -> list[str]:
             current.append(line[i : i + 2])
             i += 2
             continue
+        if c in "$`":
+            end = subst_span_end(line, i)
+            if end != -1:
+                current.append(line[i:end])
+                i = end
+                continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth = max(0, depth - 1)
         if is_comment_at(line, i):
             break  # comment: the rest of the line cannot split
-        if c == "|":
+        if c == "|" and depth == 0:
             if i + 1 < n and line[i + 1] == "|":
                 # "||" is a conditional connector, not a pipeline split
                 # point (bash binds | tighter than ||): keep it in the
@@ -305,6 +324,7 @@ def has_conditional(line: str) -> bool:
         and not inside a # comment.
     """
     quote: str | None = None
+    depth = 0  # unquoted ( ) nesting: connectors inside a group don't count
     i = 0
     n = len(line)
     while i < n:
@@ -313,6 +333,11 @@ def has_conditional(line: str) -> bool:
             if c == "\\" and quote == '"' and i + 1 < n:
                 i += 2
                 continue
+            if quote == '"' and c in "$`":
+                end = subst_span_end(line, i)
+                if end != -1:
+                    i = end
+                    continue
             if c == quote:
                 quote = None
             i += 1
@@ -320,15 +345,22 @@ def has_conditional(line: str) -> bool:
         if c == "\\" and i + 1 < n:
             i += 2
             continue
+        if c in "$`":
+            end = subst_span_end(line, i)
+            if end != -1:
+                i = end
+                continue
         if c in ("'", '"'):
             quote = c
             i += 1
             continue
         if is_comment_at(line, i):
             break  # comment: the rest of the line cannot split
-        if i + 1 < n and line[i : i + 2] == AND_AND:
-            return True
-        if i + 1 < n and line[i : i + 2] == PIPE_OR:
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0 and i + 1 < n and line[i : i + 2] in (AND_AND, PIPE_OR):
             return True
         i += 1
     return False
@@ -350,6 +382,7 @@ def split_sequential(line: str) -> list[str]:
     segments: list[str] = []
     current: list[str] = []
     quote: str | None = None
+    depth = 0  # unquoted ( ) nesting: operators inside a group never split
     i = 0
     n = len(line)
     while i < n:
@@ -359,6 +392,12 @@ def split_sequential(line: str) -> list[str]:
                 current.append(line[i : i + 2])
                 i += 2
                 continue
+            if quote == '"' and c in "$`":
+                end = subst_span_end(line, i)
+                if end != -1:
+                    current.append(line[i:end])
+                    i = end
+                    continue
             if c == quote:
                 quote = None
             current.append(c)
@@ -373,9 +412,19 @@ def split_sequential(line: str) -> list[str]:
             current.append(line[i : i + 2])
             i += 2
             continue
+        if c in "$`":
+            end = subst_span_end(line, i)
+            if end != -1:
+                current.append(line[i:end])
+                i = end
+                continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth = max(0, depth - 1)
         if is_comment_at(line, i):
             break  # comment: the rest of the line cannot split
-        if c == ";":
+        if c == ";" and depth == 0:
             segments.append("".join(current).strip())
             current = []
             i += 1
@@ -405,6 +454,7 @@ def split_command_list(line: str) -> list[tuple[str, str | None]]:
     result: list[tuple[str, str | None]] = []
     current: list[str] = []
     quote: str | None = None
+    depth = 0  # unquoted ( ) nesting: operators inside a group never split
     i = 0
     n = len(line)
     while i < n:
@@ -414,6 +464,12 @@ def split_command_list(line: str) -> list[tuple[str, str | None]]:
                 current.append(line[i : i + 2])
                 i += 2
                 continue
+            if quote == '"' and c in "$`":
+                end = subst_span_end(line, i)
+                if end != -1:
+                    current.append(line[i:end])
+                    i = end
+                    continue
             if c == quote:
                 quote = None
             current.append(c)
@@ -428,9 +484,19 @@ def split_command_list(line: str) -> list[tuple[str, str | None]]:
             current.append(line[i : i + 2])
             i += 2
             continue
+        if c in "$`":
+            end = subst_span_end(line, i)
+            if end != -1:
+                current.append(line[i:end])
+                i = end
+                continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth = max(0, depth - 1)
         if is_comment_at(line, i):
             break  # comment: the rest of the line cannot split
-        if c == ";":
+        if c == ";" and depth == 0:
             result.append(("".join(current).strip(), ";"))
             current = []
             i += 1
@@ -441,7 +507,12 @@ def split_command_list(line: str) -> list[tuple[str, str | None]]:
             current.append(AND_AND)
             i += 2
             continue
-        if c == "&":
+        if c == "&" and depth == 0:
+            if i + 1 < n and line[i + 1] == ">":
+                # `&>file` is a redirect (stdout+stderr), not a terminator.
+                current.append(c)
+                i += 1
+                continue
             # A "&" written right after a bare ">" is part of an
             # fd-duplicate redirect (2>&1, >&2) — tokenize keeps it as one
             # operator word, so it must not end a segment here. (An escaped
@@ -478,6 +549,7 @@ def split_conditional(line: str) -> list[tuple[str, str | None]]:
     result: list[tuple[str, str | None]] = []
     current: list[str] = []
     quote: str | None = None
+    depth = 0  # unquoted ( ) nesting: operators inside a group never split
     i = 0
     n = len(line)
     while i < n:
@@ -487,6 +559,12 @@ def split_conditional(line: str) -> list[tuple[str, str | None]]:
                 current.append(line[i : i + 2])
                 i += 2
                 continue
+            if quote == '"' and c in "$`":
+                end = subst_span_end(line, i)
+                if end != -1:
+                    current.append(line[i:end])
+                    i = end
+                    continue
             if c == quote:
                 quote = None
             current.append(c)
@@ -496,6 +574,16 @@ def split_conditional(line: str) -> list[tuple[str, str | None]]:
             current.append(line[i : i + 2])
             i += 2
             continue
+        if c in "$`":
+            end = subst_span_end(line, i)
+            if end != -1:
+                current.append(line[i:end])
+                i = end
+                continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth = max(0, depth - 1)
         if c in ("'", '"'):
             quote = c
             current.append(c)
@@ -503,12 +591,12 @@ def split_conditional(line: str) -> list[tuple[str, str | None]]:
             continue
         if is_comment_at(line, i):
             break  # comment: the rest of the line cannot split
-        if i + 1 < n and line[i : i + 2] == AND_AND:
+        if depth == 0 and i + 1 < n and line[i : i + 2] == AND_AND:
             result.append(("".join(current).strip(), AND_AND))
             current = []
             i += 2
             continue
-        if i + 1 < n and line[i : i + 2] == PIPE_OR:
+        if depth == 0 and i + 1 < n and line[i : i + 2] == PIPE_OR:
             result.append(("".join(current).strip(), PIPE_OR))
             current = []
             i += 2
@@ -551,6 +639,14 @@ def parse_redirects(line: str) -> tuple[list[Word], list[tuple[str, Word | None]
             if t == BACKGROUND and i == n - 1:
                 background = True
                 i += 1
+                continue
+            if t in ("&>", "&>>", ">&") and i + 1 < n:
+                # bash: `&> f` (and the older `>& f`) send stdout and stderr
+                # to f — expressed with the existing ops so every executor
+                # path handles it: stdout to f, then stderr to stdout.
+                redirects.append((">>" if t == "&>>" else ">", words[i + 1]))
+                redirects.append(("2>&1", None))
+                i += 2
                 continue
             if t == "2>&1" or BARE_DUP_RE.match(t):
                 redirects.append((t, None))

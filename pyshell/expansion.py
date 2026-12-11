@@ -40,11 +40,21 @@ def _quote_of(item: Any) -> str:
 
 
 def _mask_of(item: Any, text: str) -> str:
-    """Return the escape mask for a token, or an all-normal mask for plain strs."""
+    """Return the per-character context mask for a token.
+
+    Mask characters: ``n`` unquoted, ``l`` backslash-escaped, ``s``
+    single-quoted, ``d`` double-quoted (see tokenizer.Word). Plain strs are
+    all-unquoted.
+    """
     m = getattr(item, "esc", "") or ""
     if len(m) != len(text):
         return "n" * len(text)
     return m
+
+
+def _is_literal_ctx(c: str) -> bool:
+    """True for mask contexts where '$' is never expanded (escaped, '...')."""
+    return c in ("l", "s")
 
 
 def expand_vars_in_string(s: str, env: dict[str, Any]) -> str:
@@ -65,65 +75,120 @@ def expand_vars_in_string(s: str, env: dict[str, Any]) -> str:
 
 
 def _expand_vars_masked(s: str, env: dict[str, Any], mask: str) -> str:
-    """Variable expansion that skips '$' characters marked literal in mask."""
-    result: list[str] = []
+    """Variable expansion that skips '$' characters in literal context."""
+    return _expand_vars_ctx(s, env, mask)[0]
+
+
+def _lookup_var(env: dict[str, Any], key: str) -> str:
+    return str(env.get(key, os.environ.get(key, "")))
+
+
+def _expand_vars_ctx(s: str, env: dict[str, Any], mask: str) -> tuple[str, str]:
+    """Expand $VAR / ${VAR} / $? per character context; return (text, mask).
+
+    A '$' in literal context (escaped or single-quoted) stays literal.
+    Expanded values inherit the context of their '$' (unquoted values may
+    glob; double-quoted values never do), so the returned mask keeps
+    describing every output character for the glob step.
+    """
+    out: list[str] = []
+    out_mask: list[str] = []
+
+    def emit(text: str, ctx: str) -> None:
+        out.append(text)
+        out_mask.append(ctx * len(text))
+
     i = 0
     n = len(s)
     while i < n:
-        if s[i] == "$" and i + 1 < n:
-            if mask[i] == _LITERAL:
-                result.append("$")
-                i += 1
-                continue
-            if s[i + 1] == "{":
+        ctx = mask[i]
+        if s[i] == "$" and i + 1 < n and not _is_literal_ctx(ctx):
+            nxt = s[i + 1]
+            if nxt == "{":
                 end = s.find("}", i + 2)
                 if end != -1:
                     key = s[i + 2 : end]
                     if _SIMPLE_NAME_RE.match(key):
-                        result.append(str(env.get(key, os.environ.get(key, ""))))
+                        emit(_lookup_var(env, key), ctx)
                     else:
                         # Operator/length/substring/positional form: not
                         # supported — loud, not silent-empty (rule 3).
                         _warn_unsupported_expansion(s[i : end + 1], "expanding to empty")
-                        result.append("")
                     i = end + 1
                     continue
-            elif s[i + 1] == "?":
+            elif nxt == "?":
                 # bash-style $? : the shell's last exit code.
                 code = env.get("last_exit_code")
-                result.append(str(code) if code is not None else "")
+                emit(str(code) if code is not None else "", ctx)
                 i += 2
                 continue
-            elif s[i + 1].isalnum() or s[i + 1] == "_":
+            elif nxt.isdigit():
+                # Positional parameter: one digit, like bash ($1st is $1
+                # followed by "st"). Not supported — warn, expand to empty.
+                _warn_unsupported_expansion("$" + nxt, "expanding to empty")
+                i += 2
+                continue
+            elif nxt.isalpha() or nxt == "_":
                 j = i + 1
                 while j < n and (s[j].isalnum() or s[j] == "_"):
                     j += 1
-                key = s[i + 1 : j]
-                if key[0].isdigit():
-                    # Positional parameter ($1...$9): not supported — warn,
-                    # keep the silent-empty output so lines do not change.
-                    _warn_unsupported_expansion("$" + key, "expanding to empty")
-                    result.append("")
-                else:
-                    result.append(str(env.get(key, os.environ.get(key, ""))))
+                emit(_lookup_var(env, s[i + 1 : j]), ctx)
                 i = j
                 continue
-            elif s[i + 1] == "$":
+            elif nxt == "$":
                 # $$ (PID): not supported — warn, keep the literal.
                 _warn_unsupported_expansion("$$", "leaving it literal")
-                result.append("$$")
+                emit("$$", "s")
                 i += 2
                 continue
-            elif s[i + 1] in "*@#!-":
-                # $* $@ $# $! $-: not supported — warn, keep the literal (the
-                # character itself is appended by the next loop iteration).
-                _warn_unsupported_expansion("$" + s[i + 1], "leaving it literal")
-                result.append("$")
-                i += 1
+            elif nxt in "*@#!-":
+                # $* $@ $# $! $-: not supported — warn, keep the literal.
+                _warn_unsupported_expansion("$" + nxt, "leaving it literal")
+                emit("$" + nxt, "s")
+                i += 2
                 continue
-        result.append(s[i])
+        out.append(s[i])
+        out_mask.append(ctx)
         i += 1
-    return "".join(result)
+    return "".join(out), "".join(out_mask)
+
+
+def _expand_tilde_prefix(text: str, mask: str, stops: str = "/") -> tuple[str, str]:
+    """Expand an unquoted word-initial ``~`` / ``~user`` prefix (bash).
+
+    The tilde-prefix runs up to the first character in ``stops``; it expands
+    only when every character in it is unquoted and it contains no ``$``.
+    Returns (text, mask) with the expansion marked literal (a home directory
+    never globs).
+    """
+    if not text.startswith("~") or mask[:1] != "n":
+        return text, mask
+    k = 1
+    while k < len(text) and text[k] not in stops:
+        k += 1
+    prefix = text[:k]
+    if any(c != "n" for c in mask[:k]) or "$" in prefix:
+        return text, mask
+    home = os.path.expanduser(prefix)
+    if home == prefix:
+        return text, mask
+    return home + text[k:], "s" * len(home) + mask[k:]
+
+
+def _glob_pattern(s: str, mask: str) -> str | None:
+    """Return a glob pattern for s, or None when no glob character is live.
+
+    Only unquoted, unescaped ``*`` / ``?`` trigger globbing; every glob
+    special character in any other context is neutralized as a one-char
+    class (``[*]``, ``[?]``, ``[[]``) so the rest of the word still globs —
+    bash judges each character on its own.
+    """
+    if not any(ch in "*?" and mask[k] == "n" for k, ch in enumerate(s)):
+        return None
+    return "".join(
+        ("[" + ch + "]" if ch in "*?[" else ch) if mask[k] != "n" else ch
+        for k, ch in enumerate(s)
+    )
 
 
 def expand_tilde(s: str) -> str:
@@ -141,10 +206,10 @@ def expand_tilde(s: str) -> str:
 def expand_assignment_value(item: Any, env: dict[str, Any], offset: int = 0) -> str:
     """Expand the right-hand side of a shell-side assignment (bash rule).
 
-    Quote-aware like expand_command_argv, but never globs: single-quoted
-    words stay literal, double-quoted and unquoted words get $VAR expansion,
-    and an unquoted value starting with ~ also expands the tilde. Backslash
-    escapes are preserved as literal characters.
+    Per-character quote context like expand_command_argv, but never globs or
+    word-splits: single-quoted and escaped characters stay literal, others
+    get $VAR expansion, and an unquoted ``~`` at the value's start or right
+    after an unquoted ``:`` expands (bash: ``PATH=~/bin:~/.local/bin``).
 
     Args:
         item: Token (Word or plain str) holding the assignment value.
@@ -157,17 +222,26 @@ def expand_assignment_value(item: Any, env: dict[str, Any], offset: int = 0) -> 
         The expanded value as a plain string.
     """
     text = str(item)
-    quote = _quote_of(item)
-    if quote == "'":
-        return text[offset:]
     mask = _mask_of(item, text)
-    s = _expand_vars_masked(text[offset:], env, mask[offset:])
-    if quote == '"':
-        return s
-    # Unquoted: tilde at the value's start (bash expands X=~/bin), never glob.
-    if text[offset:].startswith("~") and mask[offset] == "n":
-        s = os.path.expanduser(s)
-    return s
+    value, vmask = text[offset:], mask[offset:]
+    # Tilde-prefixes: at the start and after each unquoted ':'.
+    parts: list[tuple[str, str]] = []
+    start = 0
+    for k, ch in enumerate(value):
+        if ch == ":" and vmask[k] == "n":
+            parts.append((value[start:k], vmask[start:k]))
+            start = k + 1
+    parts.append((value[start:], vmask[start:]))
+    out_text: list[str] = []
+    out_mask: list[str] = []
+    for idx, (ptext, pmask) in enumerate(parts):
+        if idx:
+            out_text.append(":")
+            out_mask.append("n")
+        ptext, pmask = _expand_tilde_prefix(ptext, pmask, stops="/:")
+        out_text.append(ptext)
+        out_mask.append(pmask)
+    return _expand_vars_ctx("".join(out_text), env, "".join(out_mask))[0]
 
 
 def expand_glob_argv(argv: list[str]) -> list[str]:
@@ -196,56 +270,41 @@ def expand_glob_argv(argv: list[str]) -> list[str]:
 
 
 def expand_command_argv(argv: list[str], env: dict[str, Any]) -> list[str]:
-    """Apply quote-aware variable, tilde, then glob expansion to command words.
+    """Apply quote-aware tilde, variable, then glob expansion to command words.
+
+    Each character is judged by its own quote context (tokenizer.Word.esc),
+    as bash does: ``'user='$HOME`` expands ``$HOME``; ``"$d"/*.txt`` globs
+    the unquoted ``*``; an escaped or quoted glob character stays literal even
+    when a variable in the same word expands (``\\*.$ext`` is the literal
+    ``*.txt``, never every .txt file).
 
     Args:
         argv: Tokens (Word or plain str) before expansion.
         env: Environment for $VAR expansion.
 
     Returns:
-        New list of strings: single-quoted words pass through literally;
-        double-quoted words get $VAR expansion only; unquoted words get
-        $VAR, ~, and glob expansion. Backslash-escaped characters are never
-        expanded or globbed.
+        New list of strings. An unquoted word that expands to nothing is
+        dropped (bash: ``ls $UNSET f`` runs ``ls f``); a quoted empty word
+        (``""``) stays an argument.
     """
     out: list[str] = []
     for item in argv:
         text = str(item)
-        quote = _quote_of(item)
-        if quote == "'":
-            out.append(text)
-            continue
         mask = _mask_of(item, text)
-        s = _expand_vars_masked(text, env, mask)
-        if quote == '"':
+        t_text, t_mask = _expand_tilde_prefix(text, mask)
+        s, smask = _expand_vars_ctx(t_text, env, t_mask)
+        if not s:
+            if text and _quote_of(item) == "" and not any(c in "sd" for c in mask):
+                continue  # unquoted expansion to nothing: no argument
             out.append(s)
             continue
-        # Unquoted: tilde (word-initial and unescaped), then glob.
-        if text.startswith("~") and mask[0] == "n":
-            s = os.path.expanduser(s)
-        # Glob when at least one glob character is unescaped. An escaped
-        # glob character is neutralized as a character class ([*], [?]) so
-        # the rest of the pattern still globs — bash judges each character
-        # on its own, and Python's glob does not honor backslash escapes on
-        # POSIX. When variable expansion changed the word's length the
-        # escape mask no longer maps onto s, so s is globbed as-is (bash
-        # globs expansion results too).
-        has_unescaped_glob = any(mask[k] != _LITERAL for k, ch in enumerate(text) if ch in "*?")
-        if ("*" in s or "?" in s) and (has_unescaped_glob or len(s) != len(text)):
-            if len(s) == len(text):
-                pattern = "".join(
-                    ("[*]" if ch == "*" else "[?]")
-                    if mask[k] == _LITERAL and ch in "*?"
-                    else ch
-                    for k, ch in enumerate(s)
-                )
-            else:
-                pattern = s
-            matches = glob_module.glob(pattern, recursive="**" in pattern)
-            if matches:
-                out.extend(sorted(matches))
-            else:
-                out.append(s)
+        pattern = _glob_pattern(s, smask)
+        if pattern is None:
+            out.append(s)
+            continue
+        matches = glob_module.glob(pattern, recursive="**" in pattern)
+        if matches:
+            out.extend(sorted(matches))
         else:
             out.append(s)
     return out
@@ -259,17 +318,13 @@ def expand_redirect_path(path: str | None, env: dict[str, Any]) -> str | None:
         env: Environment for $VAR expansion.
 
     Returns:
-        Expanded string (single-quoted targets stay literal; double-quoted
-        get $VAR only; unquoted get $VAR and ~), or None if path is None.
+        Expanded string, judged per character (quoted and escaped characters
+        stay literal; unquoted ones get $VAR and a word-initial ~), or None
+        if path is None. Redirect targets are never globbed.
     """
     if path is None:
         return None
     text = str(path)
-    quote = _quote_of(path)
-    if quote == "'":
-        return text
     mask = _mask_of(path, text)
-    s = _expand_vars_masked(text, env, mask)
-    if quote == '"':
-        return s
-    return os.path.expanduser(s)
+    t_text, t_mask = _expand_tilde_prefix(text, mask)
+    return _expand_vars_ctx(t_text, env, t_mask)[0]
