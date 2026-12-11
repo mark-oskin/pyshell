@@ -8,6 +8,7 @@ via run_command and run_pipeline. Redirects are applied in _apply_redirects.
 import ast
 import io
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -27,6 +28,7 @@ from pyshell.builtins import (
     run_cat,
     run_echo,
     run_mkdir,
+    update_pwd_env,
 )
 from pyshell.expansion import expand_command_argv, expand_redirect_path
 from pyshell.parser import parse_line
@@ -35,6 +37,17 @@ from pyshell.subprocess_env import subprocess_env
 
 # Type for redirect list: (op, path or None for 2>&1)
 Redirects = list[tuple[str, str | None]]
+
+# Any fd-duplicate form: "<dst>&<src>" or bare ">&<src>" (dst 1), e.g.
+# ">&1", "1>&1", "2>&2", "3>&1". The parser routes these here via
+# FD_DUP_RE/BARE_DUP_RE; _apply_redirects accepts the self-duplicates as
+# bash no-ops and warns on the rest.
+_DUP_ANY_RE = re.compile(r"^(\d*)>&(\d+)$")
+
+# Pipeline stage kinds whose stdout the next stage can consume as a stream
+# (fd-chained) instead of needing the output materialized as a string.
+# "empty"/"winbuiltin" successors need the string (or drop the output).
+_STREAM_CONSUMERS = frozenset({"external", "python", "builtin", "truefalse"})
 
 # Names recognized as shell commands. Python-namespace helpers (run,
 # run_capture) are deliberately NOT here: they are not shell commands, and
@@ -795,6 +808,7 @@ class Executor:
                 self._dir_stack.append(cwd)
                 os.environ["OLDPWD"] = cwd  # bash: pushd updates OLDPWD too
                 os.chdir(path)
+                update_pwd_env()
             else:
                 if not self._dir_stack:
                     print("pyshell: pushd: directory stack empty", file=sys.stderr)
@@ -804,6 +818,7 @@ class Executor:
                 self._dir_stack[-1] = cwd
                 os.environ["OLDPWD"] = cwd
                 os.chdir(target)
+                update_pwd_env()
             self._set_exit_code(0)
             return None
         if name == "popd":
@@ -814,6 +829,7 @@ class Executor:
             target = self._dir_stack.pop()
             os.environ["OLDPWD"] = os.getcwd()
             os.chdir(target)
+            update_pwd_env()
             self._set_exit_code(0)
             return None
         if name == "dirs":
@@ -831,14 +847,18 @@ class Executor:
                 return None
             path = args[0]
             try:
+                # The callback (_run_file_in_current_shell) reports each
+                # failing line once and continues (bash: source runs on
+                # past a failing command), and sets $? per line — so a
+                # success here must NOT clobber the last line's exit code.
                 self._source_callback(path)
             except SystemExit:
                 raise
             except Exception as e:
+                # Only file-read failures reach here; the callback already
+                # reported per-line errors.
                 print(f"pyshell: source: {e}", file=sys.stderr)
                 self._set_exit_code(1)
-            else:
-                self._set_exit_code(0)
             return None
         try:
             result = run_builtin_command(name, args)
@@ -895,6 +915,58 @@ class Executor:
             name == "history" and self._history_callback is None
         ) and not (name == "env" and len(expanded) > 1)
 
+    def _peek_stage_kind(
+        self,
+        segments: list,
+        j: int,
+        env: dict,
+        segment_sources: list[str] | None,
+        segment_python: list[bool] | None,
+    ) -> str:
+        """Classify segment j's kind without resolving it (chaining decision).
+
+        Called from an *external* stage's iteration to decide whether that
+        stage's stdout can be fd-chained into segment j. The expansion here
+        is safe: an external stage cannot mutate the namespace or cwd before
+        segment j's own (still lazy) expansion in the loop, so the peek sees
+        the same state the loop will.
+
+        Args:
+            segments: All pipeline segments (raw argv lists).
+            j: Index of the segment to classify.
+            env: The current namespace (for expansion).
+            segment_sources: Original segment text per stage, if given.
+            segment_python: Caller's per-stage Python classification, if given.
+
+        Returns:
+            "empty", "python", "truefalse", "winbuiltin", "builtin", or
+            "external". Resolution is deferred to the loop: an unresolvable
+            name still counts as "external" (the producer chains to it, then
+            it reports 127 and breaks, closing the pipe).
+        """
+        if j >= len(segments) or not segments[j]:
+            return "empty"
+        if segment_python is not None and j < len(segment_python):
+            is_python = segment_python[j]
+        else:
+            seg_text = (
+                segment_sources[j].strip()
+                if segment_sources and j < len(segment_sources)
+                else ""
+            )
+            is_python = bool(seg_text) and parse_line(seg_text)[0] == "python"
+        if is_python:
+            return "python"
+        expanded = expand_command_argv(list(segments[j]), env)
+        name = expanded[0] if expanded else ""
+        if name in ("true", "false"):
+            return "truefalse"
+        if os.name == "nt" and name in ("cat", "echo", "ls", "dir"):
+            return "winbuiltin"
+        if name in BUILTIN_NAMES or name == ".":
+            return "builtin"
+        return "external"
+
     def run_pipeline(
         self,
         segments: list[list[str]],
@@ -911,11 +983,15 @@ class Executor:
         stdin redirects feed the first stage, output redirects the last.
         Shell builtins run as stages too — their output is captured and fed
         to the next stage — and ``exit`` in a stage ends the stage, not the
-        shell (bash subshell semantics). Background: an all-external pipeline
-        runs as one job holding every stage process; pipelines containing
-        Python stages — or builtin stages other than ``true``/``false``
-        no-ops — run in the foreground with a warning (no job-control
-        handoff for them).
+        shell (bash subshell semantics). Consecutive external stages are
+        launched up front and fd-chained with pipes (as the background path
+        does), so a producer that only exits when consumed — ``yes | head``,
+        ``tail -f /dev/null | cat`` — no longer deadlocks the shell; the
+        pipeline's status is the last stage's, like bash. Background: an
+        all-external pipeline runs as one job holding every stage process;
+        pipelines containing Python stages — or builtin stages other than
+        ``true``/``false`` no-ops — run in the foreground with a warning (no
+        job-control handoff for them).
 
         Args:
             segments: List of argv lists (one per stage).
@@ -975,6 +1051,17 @@ class Executor:
                 )
         stage_redirects = _normalize_stage_redirects(segments, redirects, segment_redirects)
         opened_streams: list[Any] = []
+        # Foreground fd-chaining state: a stage whose stdout the next stage
+        # consumes as a stream is launched (not communicated) and chained
+        # pipe-to-pipe, like the background path. That is what lets a
+        # producer that only exits when consumed (`yes`, `tail -f`) run in
+        # the foreground: the consumer is already reading the pipe when the
+        # producer writes. chain_stream is the open read end waiting to be
+        # handed to the next stage; chain_proc its producer (reaped at end).
+        chain_procs: list[Any] = []
+        chain_stream: Any = None
+        chain_proc: Any = None
+        drain_threads: list[Any] = []
         try:
             last_stdout: str | None = None
             last_code = 0
@@ -1002,11 +1089,30 @@ class Executor:
                         bool(seg_text) and parse_line(seg_text)[0] == "python"
                     )
                 if is_python_stage:
+                    # Stream precedence (bash): the stage's own `<` wins; else
+                    # the fd chain from a deferred external stage; else the
+                    # materialized prior output as text. The caller owns and
+                    # closes whatever stdin it wires (_run_python_pipeline_stage).
+                    if stdin_f is not None:
+                        stream_in: Any = stdin_f
+                        _close_stream(chain_stream)
+                        chain_stream = None
+                        chain_proc = None
+                        stdin_text: str | None = None
+                    elif chain_stream is not None:
+                        stream_in = chain_stream
+                        chain_stream = None
+                        chain_proc = None
+                        stdin_text = None
+                    else:
+                        stream_in = None
+                        stdin_text = last_stdout if i > 0 else None
                     last_stdout = self._run_python_pipeline_stage(
                         seg_text,
-                        last_stdout if i > 0 else None,
-                        stdin_f,
+                        stdin_text,
+                        stream_in,
                     )
+                    _close_stream(stream_in)
                     last_code = self._last_exit_code
                     if stdout_f is not None:
                         # The stage's own redirect consumed its output.
@@ -1031,11 +1137,27 @@ class Executor:
                 argv = expand_command_argv(argv, env)
                 name, args = argv[0], argv[1:]
                 if name in ("true", "false"):
+                    # Closing the chain pipe SIGPIPEs the producer, so
+                    # `yes | true` returns instead of hanging; the deferred
+                    # producer is reaped in the finally.
+                    _close_stream(chain_stream)
+                    chain_stream = None
+                    chain_proc = None
                     last_stdout = ""
                     last_code = 0 if name == "true" else 1
                     continue
                 if os.name == "nt" and name in ("cat", "echo", "ls", "dir"):
                     # Same builtins run_command uses on Windows.
+                    if chain_stream is not None:
+                        # In-process stage: materialize the deferred
+                        # producer's output as a string first.
+                        try:
+                            prev_out, _prev_err = chain_proc.communicate()
+                            last_stdout = prev_out or ""
+                        except OSError:
+                            last_stdout = ""
+                        chain_stream = None
+                        chain_proc = None
                     try:
                         if name == "cat":
                             if len(argv) > 1:
@@ -1066,7 +1188,18 @@ class Executor:
                     # its own expansion exactly once.
                     buf = io.StringIO()
                     old_stdout = sys.stdout
+                    old_stdin = sys.stdin
+                    chain_in = chain_stream
                     sys.stdout = buf
+                    if chain_in is not None:
+                        # Stream the producer's output into the builtin's
+                        # stdin (an env-fallthrough subprocess inherits it via
+                        # _safe_stdin). Closing the pipe after the dispatch
+                        # SIGPIPEs the producer, so `yes | pwd` returns
+                        # instead of hanging.
+                        sys.stdin = chain_in
+                        chain_stream = None
+                        chain_proc = None
                     stage_exit: int | None = None
                     try:
                         ret = self.run_command(list(segments[i]))
@@ -1075,6 +1208,9 @@ class Executor:
                         ret = None
                     finally:
                         sys.stdout = old_stdout
+                        sys.stdin = old_stdin
+                        if chain_in is not None:
+                            _close_stream(chain_in)
                     text = buf.getvalue()
                     if isinstance(ret, str) and ret:
                         # Builtins that *return* output (pwd, dirs) behave as
@@ -1103,6 +1239,11 @@ class Executor:
                     continue
                 resolved = resolve_command_argv(argv)
                 if resolved is None:
+                    # A deferred producer's pipe is closed so it dies of
+                    # SIGPIPE rather than blocking on a stage that never runs.
+                    _close_stream(chain_stream)
+                    chain_stream = None
+                    chain_proc = None
                     last_code = 127
                     self._set_exit_code(127)
                     print(f"pyshell: command not found: {name}", file=sys.stderr)
@@ -1112,9 +1253,22 @@ class Executor:
                 # When capturing (command substitution uses a pipe, not the real stdout), don't pass sys.stderr to Popen (Windows can close it).
                 capturing = out_target is not getattr(sys, "__stdout__", sys.stdout) or not _has_fileno(out_target)
                 use_pipe_for_last = is_last and not _has_fileno(out_target)
+                # Decide before launching whether this stage's output can be
+                # deferred: a non-last stage whose successor consumes it as a
+                # stream (fd chain) is launched without communicating, so an
+                # infinite producer never blocks the pipeline. The peek is
+                # safe here — an external stage cannot mutate the namespace
+                # or cwd before the next stage's own (still lazy) expansion.
+                next_kind = self._peek_stage_kind(
+                    segments, i + 1, env, segment_sources, segment_python
+                )
+                defer = (not is_last) and next_kind in _STREAM_CONSUMERS
                 proc_stdin: Any = None
+                chain_in = chain_stream
                 if stdin_f is not None:
                     proc_stdin = stdin_f
+                elif chain_in is not None:
+                    proc_stdin = chain_in
                 elif last_stdout is not None:
                     proc_stdin = subprocess.PIPE
                 else:
@@ -1156,30 +1310,72 @@ class Executor:
                         env=subprocess_env(),
                         text=True,
                     )
-                    # Feed prior-stage output through communicate(input=...) so
-                    # large data cannot deadlock on a pre-write to the child.
-                    stdin_data = (
-                        last_stdout
-                        if last_stdout is not None and proc_stdin == subprocess.PIPE
-                        else None
-                    )
-                    try:
-                        out, err = proc.communicate(input=stdin_data)
-                    finally:
-                        if close_proc_stdout:
-                            proc_stdout.close()
-                    if capturing and err:
+                    if chain_in is not None:
+                        # The child holds its own dup of the producer's pipe;
+                        # close ours so the producer sees EOF/SIGPIPE when the
+                        # chain ends (and so this frame pins nothing open).
+                        _close_stream(chain_in)
+                        chain_stream = None
+                        chain_proc = None
+                    if defer:
+                        # Launched, not waited on: chain stdout into the next
+                        # stage (or drop it) and reap in the finally.
+                        chain_procs.append(proc)
+                        if proc_stdin == subprocess.PIPE:
+                            # Feed the materialized prior output on a thread:
+                            # a pre-write here could deadlock against a child
+                            # that is itself still producing.
+                            threading.Thread(
+                                target=_feed_stdin,
+                                args=(proc.stdin, last_stdout or ""),
+                                daemon=True,
+                            ).start()
+                        if proc_stdout is subprocess.PIPE:
+                            chain_stream = proc.stdout
+                            chain_proc = proc
+                            last_stdout = None
+                        else:
+                            # This stage's own redirect consumed its output;
+                            # the next stage sees EOF (bash).
+                            last_stdout = ""
+                        if capturing and proc_stderr is subprocess.PIPE:
+                            # Deferred stages are never communicated: drain
+                            # stderr on a thread so a chatty producer cannot
+                            # block on a full pipe. Joined (bounded) at the
+                            # end so the text lands before the prompt returns,
+                            # like the communicated path.
+                            t = threading.Thread(
+                                target=_drain_stderr_to,
+                                args=(proc.stderr, sys.stderr),
+                                daemon=True,
+                            )
+                            t.start()
+                            drain_threads.append(t)
+                    else:
+                        # Feed prior-stage output through communicate(input=...) so
+                        # large data cannot deadlock on a pre-write to the child.
+                        stdin_data = (
+                            last_stdout
+                            if last_stdout is not None and proc_stdin == subprocess.PIPE
+                            else None
+                        )
                         try:
-                            sys.stderr.write(err)
-                            sys.stderr.flush()
-                        except OSError:
-                            pass  # e.g. stderr closed on Windows when capturing
-                    last_stdout = out or ""
-                    if use_pipe_for_last and last_stdout:
-                        out_target.write(last_stdout)
-                        if hasattr(out_target, "flush"):
-                            out_target.flush()
-                    last_code = _exit_from_returncode(proc.returncode)
+                            out, err = proc.communicate(input=stdin_data)
+                        finally:
+                            if close_proc_stdout:
+                                proc_stdout.close()
+                        if capturing and err:
+                            try:
+                                sys.stderr.write(err)
+                                sys.stderr.flush()
+                            except OSError:
+                                pass  # e.g. stderr closed on Windows when capturing
+                        last_stdout = out or ""
+                        if use_pipe_for_last and last_stdout:
+                            out_target.write(last_stdout)
+                            if hasattr(out_target, "flush"):
+                                out_target.flush()
+                        last_code = _exit_from_returncode(proc.returncode)
                 except FileNotFoundError:
                     last_code = 127
                     self._set_exit_code(127)
@@ -1195,6 +1391,24 @@ class Executor:
             self._set_exit_code(130)
             raise
         finally:
+            _close_stream(chain_stream)
+            for p in chain_procs:
+                try:
+                    # Best-effort reap: a deferred producer whose read end we
+                    # closed dies of SIGPIPE; one that ignores it (or never
+                    # writes, `sleep 30 | true`) is orphaned rather than
+                    # stalling the shell — the prompt returns bash-style.
+                    p.wait(timeout=2)
+                except Exception:
+                    pass
+            for t in drain_threads:
+                # The child is reaped, so the pipe is at EOF and the drain
+                # finishes; the bound only matters for orphans still holding
+                # the write end open.
+                try:
+                    t.join(timeout=1)
+                except Exception:
+                    pass
             for f in opened_streams:
                 try:
                     f.close()
@@ -1357,6 +1571,46 @@ def _close_stream(stream: Any) -> None:
         pass
 
 
+def _feed_stdin(stream: Any, data: str) -> None:
+    """Write materialized prior-stage output into a deferred stage's stdin.
+
+    Runs on a thread: a pre-write before the child starts reading could
+    deadlock against a child that is itself still producing (the reason
+    communicate(input=...) exists), and a deferred stage is never
+    communicated. Errors are swallowed — the child may have died early
+    (EPIPE), and closing its stdin gives it EOF either way.
+    """
+    try:
+        stream.write(data)
+    except Exception:
+        pass
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+def _drain_stderr_to(stderr_stream: Any, dest: Any) -> None:
+    """Forward a deferred stage's captured stderr to dest, on a thread.
+
+    Deferred stages are never communicated, so without this drain a chatty
+    producer could block on a full stderr pipe. Errors are swallowed: dest
+    may be closed (Windows capture) or the stream may be a test mock.
+    """
+    try:
+        data = stderr_stream.read()
+    except Exception:
+        return
+    if not data:
+        return
+    try:
+        dest.write(data)
+        dest.flush()
+    except Exception:
+        pass
+
+
 def _safe_stdin() -> Any:
     """Return stdin for subprocess; use DEVNULL if sys.stdin has no fileno.
 
@@ -1389,8 +1643,10 @@ def _apply_redirects(redirects: Redirects) -> tuple[Any, Any, Any, bool]:
 
     Args:
         redirects: List of (op, path). op in ">", ">>", "1>", "1>>", "<",
-            "<<<", "2>", "2>>", "2>&1", ">&2", "1>&2"; other fd forms are
-            warned and ignored. For ">&2"/"1>&2" the stdout side is the
+            "<<<", "2>", "2>>", "2>&1", ">&2", "1>&2". Self-duplicates
+            (dst == src forms, e.g. ">&1", "1>&1", "2>&2") are bash no-ops
+            and accepted silently; any other fd-dup form is warned and
+            ignored. For ">&2"/"1>&2" the stdout side is the
             stderr file when one is open (shared), else a duplicate of the
             real stderr fd — never sys.stderr itself, so callers can always
             close what they get.
@@ -1464,7 +1720,11 @@ def _apply_redirects(redirects: Redirects) -> tuple[Any, Any, Any, bool]:
                     stdout_f = open(os.dup(2), "w", encoding="utf-8")
                     opened.append(stdout_f)
             else:
-                print(f"pyshell: warning: unsupported redirect: {op}", file=sys.stderr)
+                m = _DUP_ANY_RE.match(op)
+                if m is not None and (m.group(1) or "1") == m.group(2):
+                    pass  # self-dup (>&1, 1>&1, 2>&2): bash no-op, accept silently
+                else:
+                    print(f"pyshell: warning: unsupported redirect: {op}", file=sys.stderr)
     except OSError:
         for f in opened:
             try:

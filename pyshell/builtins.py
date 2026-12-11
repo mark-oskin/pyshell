@@ -16,6 +16,20 @@ from pyshell.subprocess_env import subprocess_env
 if TYPE_CHECKING:
     from pyshell.shell import Shell
 
+def update_pwd_env() -> None:
+    """Sync $PWD with the real working directory (bash updates PWD on cd).
+
+    Called after every chdir (cd, pushd, popd) and once at shell startup, so
+    ``cd d1; echo $PWD`` shows the new directory instead of a stale one. The
+    value is the physical path from getcwd() (symlinks resolved), matching
+    how the prompt renders {cwd}.
+    """
+    try:
+        os.environ["PWD"] = os.getcwd()
+    except OSError:  # pragma: no cover - cwd vanished mid-command
+        pass
+
+
 # One-line description for every builtin (shell command or Python callable)
 BUILTIN_HELP: dict[str, str] = {
     "alias": "List or define command aliases. alias, alias name=value, alias name",
@@ -486,12 +500,14 @@ def make_builtins(
                 return
             os.chdir(old)
             os.environ["OLDPWD"] = prev
+            update_pwd_env()
             return
         if path:
             os.chdir(os.path.expanduser(path))
         else:
             os.chdir(os.path.expanduser("~"))
         os.environ["OLDPWD"] = prev
+        update_pwd_env()
 
     def pwd() -> str:
         """Return current working directory."""
@@ -637,6 +653,7 @@ def run_builtin_command(name: str, args: list[str]) -> str | int | None:
         if not args:
             os.chdir(os.path.expanduser("~"))
             os.environ["OLDPWD"] = prev
+            update_pwd_env()
             return ""
         # bash joins args WITHOUT stripping: trailing spaces are part of the
         # path (`cd "  "` fails like any other bad path).
@@ -649,6 +666,7 @@ def run_builtin_command(name: str, args: list[str]) -> str | int | None:
                 return 2  # match bash
             os.chdir(old)
             os.environ["OLDPWD"] = prev
+            update_pwd_env()
             return os.getcwd()
         if path == "":
             return ""  # bash: `cd ""` is a no-op with rc 0
@@ -656,6 +674,7 @@ def run_builtin_command(name: str, args: list[str]) -> str | int | None:
         # exits 1); dispatch turns the OSError into the bash-style message.
         os.chdir(os.path.expanduser(path))
         os.environ["OLDPWD"] = prev
+        update_pwd_env()
         return ""
 
     if name == "pwd":

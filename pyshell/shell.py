@@ -12,7 +12,9 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from typing import Any
+from pyshell.builtins import update_pwd_env
 from pyshell.line_reader import LineEditor, word_at_cursor
 from pyshell.parser import (
     parse_redirects,
@@ -418,6 +420,9 @@ class Shell:
         self._subst_depth = 0  # command-substitution recursion guard
         self._pending_lines: list[str] = []  # pushback for line reading
         self._editor: LineEditor | None = None  # cached line editor
+        # Sync $PWD with the real cwd at startup (bash sets PWD before the
+        # first prompt; cd/pushd/popd keep it updated from here on).
+        update_pwd_env()
 
     def run(self, run_rc: bool = True) -> int:
         """Run the read-eval-print loop. Returns exit code. run_rc=False skips .pyshellrc."""
@@ -460,14 +465,23 @@ class Shell:
         return exit_code
 
     def _run_file_in_current_shell(self, path: str) -> None:
-        """Run a script file in the current shell (same namespace). Used by source / ."""
+        """Run a script file in the current shell (same namespace). Used by source / .
+
+        Like bash (and like run_script): a failing line is reported once
+        (``Error: …`` on stderr, $?=1) and the file continues; only an
+        explicit exit (SystemExit) stops it. The exit code after sourcing is
+        the last evaluated line's, so the executor dispatch must not clobber
+        it with a blanket 0.
+        """
         path = os.path.expanduser(path)
         try:
             with open(path, encoding="utf-8") as f:
                 content = f.read()
         except OSError as e:
             raise OSError(f"cannot read {path}: {e}") from e
+        evaluated = 0
         for line in self._iter_script_lines(content):
+            evaluated += 1
             try:
                 result = self._eval(line)
                 if result is not None and result != "":
@@ -476,7 +490,10 @@ class Shell:
                 raise
             except Exception as e:
                 print(f"Error: {e}", file=sys.stderr)
-                raise
+                self.executor._set_exit_code(1)
+        if evaluated == 0:
+            # bash: sourcing an empty file succeeds.
+            self.executor._set_exit_code(0)
 
     def _run_startup_config(self) -> None:
         """Run .pyshellrc from cwd or home if present."""
@@ -992,10 +1009,165 @@ class Shell:
     def _run_and_capture(self, line: str) -> tuple[str, int]:
         """Run one line through _eval, capture stdout, return (output, exit_code).
 
+        On POSIX this forks a child (bash-subshell semantics): the child
+        inherits the full namespace — so ``$(pwd)``, ``$(2+3)`` and user
+        functions work — but its side effects (cwd, aliases, os.environ,
+        namespace assignments) die with it, and it runs at its place in the
+        command list rather than before the whole line. On Windows (no fork)
+        it falls back to running in-process, where side effects do leak.
+        """
+        if hasattr(os, "fork"):
+            try:
+                return self._run_and_capture_forked(line)
+            except OSError:
+                pass  # fork failed (fd/thread limits) — fall back in-process
+        return self._run_and_capture_inline(line)
+
+    def _run_and_capture_forked(self, line: str) -> tuple[str, int]:
+        """Forked capture: run the line in a child, pipe stdout and stderr back.
+
+        The child rebinds fds 1/2 to the capture pipes and its Python-level
+        stdout/stderr to fd-backed streams (so prints and subprocess output
+        land in the capture even when the parent's streams were replaced, e.g.
+        under pytest), then exits via os._exit — no REPL cleanup, no atexit,
+        nothing the parent would double-run. The parent drains both pipes on
+        threads (a child's subprocesses may write either), waits for the
+        child, and forwards the child's stderr to this shell's stderr so
+        diagnostics still reach the user.
+        """
+        # Flush before the child inherits the buffers: it rebinds
+        # stdout/stderr, so anything unflushed here would be lost or, worse,
+        # duplicated by the inherited buffer objects.
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        out_r, out_w = os.pipe()
+        err_r, err_w = os.pipe()
+        try:
+            pid = os.fork()
+        except OSError:
+            for fd in (out_r, out_w, err_r, err_w):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise  # caller falls back to the in-process path
+        if pid == 0:
+            code = 0
+            try:
+                os.dup2(out_w, 1)
+                os.dup2(err_w, 2)
+            except OSError:  # pragma: no cover - fds exhausted
+                os._exit(1)
+            for fd in (out_r, out_w, err_r, err_w):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                # closefd=False: os._exit must not race stream cleanup with
+                # the fds; flushing below is what pushes the data out.
+                sys.stdout = open(1, "w", encoding=enc, closefd=False)  # noqa: SIM115
+                sys.stderr = open(2, "w", encoding=enc, closefd=False)  # noqa: SIM115
+            except (OSError, ValueError):  # pragma: no cover - defensive
+                pass  # keep inherited streams; the fds are redirected anyway
+            try:
+                result = self._eval(line.strip())
+                if result is not None and result != "":
+                    # Builtins that *return* output (pwd, dirs) must still
+                    # land in the capture — bash's $(pwd). Commands that
+                    # already printed return "" or None, so this never
+                    # doubles output.
+                    print(result)
+                code = self.executor._last_exit_code
+            except SystemExit as e:
+                # `exit` inside a substitution ends only the subshell (bash:
+                # `echo a $(exit 1)` still prints "a" and keeps the shell
+                # alive); its code becomes this capture's status. The parent's
+                # _running is untouched — the child never gets near it.
+                code = _system_exit_code(e)
+            except BaseException as e:
+                # A failing line in a substitution reports once and yields an
+                # empty expansion (bash keeps going with $?=1); it must not
+                # kill the outer shell.
+                try:
+                    print(f"Error: {e}", file=sys.stderr)
+                except Exception:
+                    pass
+                code = 1
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except Exception:
+                pass
+            os._exit(code)
+        # Parent: close the write ends, drain both pipes, reap the child.
+        for fd in (out_w, err_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        out_chunks: list[str] = []
+        err_chunks: list[str] = []
+
+        def drain(fd: int, chunks: list[str]) -> None:
+            try:
+                with os.fdopen(fd, "r", encoding=enc, errors="replace") as read_pipe:
+                    chunks.append(read_pipe.read())
+            except OSError:  # pragma: no cover - defensive
+                pass
+
+        readers = [
+            threading.Thread(target=drain, args=(out_r, out_chunks), daemon=True),
+            threading.Thread(target=drain, args=(err_r, err_chunks), daemon=True),
+        ]
+        for t in readers:
+            t.start()
+        try:
+            _, status = os.waitpid(pid, 0)
+        except KeyboardInterrupt:
+            # The child shares this process group, so Ctrl-C reached it too;
+            # reap it briefly before letting the interrupt propagate.
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                try:
+                    wpid, wstatus = os.waitpid(pid, os.WNOHANG)
+                except ChildProcessError:
+                    break  # already reaped
+                if wpid:
+                    status = wstatus
+                    break
+                time.sleep(0.05)
+            raise
+        for t in readers:
+            t.join()
+        if os.WIFEXITED(status):
+            code = os.WEXITSTATUS(status)
+        elif os.WIFSIGNALED(status):
+            code = 128 + os.WTERMSIG(status)
+        else:  # pragma: no cover - stopped/killed other than by a signal
+            code = 1
+        if err_chunks:
+            try:
+                sys.stderr.write("".join(err_chunks))
+                sys.stderr.flush()
+            except (OSError, ValueError):
+                pass  # e.g. stderr closed on Windows when capturing
+        return ("".join(out_chunks), code)
+
+    def _run_and_capture_inline(self, line: str) -> tuple[str, int]:
+        """In-process capture fallback (no fork: Windows).
+
         Uses a real pipe (not StringIO) so pipelines get a real fd and produce
         output on all platforms. A reader thread drains the pipe while the
         command runs, so output larger than the pipe buffer cannot deadlock;
-        the thread owns and closes the read end on every path.
+        the thread owns and closes the read end on every path. Unlike the
+        forked path, this runs in the parent: side effects (cd, alias,
+        namespace writes) leak into the shell, and the line runs before any
+        earlier ``;`` segment — known Windows-only limitations.
         """
         old_stdout = sys.stdout
         rfd, wfd = os.pipe()

@@ -12,7 +12,7 @@ import unittest.mock
 from contextlib import redirect_stderr, redirect_stdout
 
 from pyshell.executor import Executor, _job_control_available, _exit_from_returncode
-from pyshell.builtins import run_builtin_command, run_ls_dir, run_cat
+from pyshell.builtins import run_builtin_command, run_ls_dir, run_cat, update_pwd_env
 
 
 class TestRunPython(unittest.TestCase):
@@ -289,9 +289,14 @@ class TestRunPipeline(unittest.TestCase):
                     [["cat", "README.md"], ["for", "f", "in", "sys.stdin:"]],
                     segment_sources=["cat README.md", "for f in sys.stdin:"],
                 )
-                # Third arg: the stage's `<` redirect stdin file (None here).
+                # Consecutive external stages are fd-chained: the producer is
+                # launched (not communicated), so the Python stage receives the
+                # producer's stdout pipe as its stdin stream (third arg), not
+                # materialized text (second arg is None). This is what lets an
+                # infinite producer (`yes`) feed a Python stage without
+                # deadlocking.
                 mock_py.assert_called_once_with(
-                    "for f in sys.stdin:", "hello\n", None
+                    "for f in sys.stdin:", None, proc.stdout
                 )
 
     def test_pipeline_python_last_stage_prints_stdout(self):
@@ -1552,3 +1557,189 @@ class TestStdoutFlushOrdering(unittest.TestCase):
         with os.fdopen(rfd, "r", encoding="utf-8") as r:
             data = r.read()
         self.assertEqual(data.splitlines(), ["parent", "child"])
+
+
+class TestPipelineFdChaining(unittest.TestCase):
+    """Regression: consecutive external stages are fd-chained, not serialized.
+
+    The old code ran each stage's `communicate()` before starting the next,
+    so an infinite producer (`yes | head -1`) deadlocked: the producer was
+    waited on before the consumer ever ran. Chaining launches stages and
+    wires stdout->stdin as pipes, so both run concurrently and the consumer's
+    exit SIGPIPEs the producer.
+    """
+
+    # Rate-limited infinite producer: prints 1, 2, 3, ... flushed immediately
+    # so a consumer reading one line gets it without waiting for the pipe to
+    # fill, then dies of SIGPIPE when that consumer exits.
+    _YES = (
+        "import time\n"
+        "n = 0\n"
+        "while True:\n"
+        "    n += 1\n"
+        "    print(n, flush=True)\n"
+        "    time.sleep(0.01)"
+    )
+
+    def _yes(self):
+        return [sys.executable, "-c", self._YES]
+
+    def test_infinite_producer_does_not_deadlock(self):
+        """`yes | head -1` must return promptly (old code hung forever)."""
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        head = [sys.executable, "-c", "import sys; print(sys.stdin.readline(), end='')"]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            ex.run_pipeline([self._yes(), head])
+        self.assertEqual(out.getvalue().strip(), "1")
+        self.assertEqual(ex._last_exit_code, 0)
+
+    def test_producer_into_true_does_not_deadlock(self):
+        """`yes | true` must return: true closes the pipe, SIGPIPE kills yes."""
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        ex.run_pipeline([self._yes(), ["true"]])
+        self.assertEqual(ex._last_exit_code, 0)
+
+    def test_producer_into_python_stage_does_not_deadlock(self):
+        """An infinite external producer feeding a Python stage must not hang.
+
+        Stage 0 is classified external (segment_python=False) so the producer
+        runs as a subprocess; stage 1 is a Python stage (segment_python=True)
+        that reads one line from the chained stream.
+        """
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            ex.run_pipeline(
+                [self._yes(), ["python-stage"]],
+                segment_sources=[
+                    "yes-producer",
+                    "import sys; line = sys.stdin.readline(); print(line, end='')",
+                ],
+                segment_python=[False, True],
+            )
+        # The Python stage read the producer's first line.
+        self.assertIn("1", out.getvalue())
+
+    def test_chained_stages_preserve_output(self):
+        """Three-stage external chain: a | b | c wires stdout->stdin correctly."""
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            ex.run_pipeline(
+                [
+                    [sys.executable, "-c", "print('alpha'); print('beta'); print('gamma')"],
+                    [sys.executable, "-c", "import sys; [print(l.strip().upper()) for l in sys.stdin]"],
+                    [sys.executable, "-c", "import sys; data = sys.stdin.read(); print(len(data.strip().splitlines()))"],
+                ]
+            )
+        # Last stage counts 3 lines.
+        self.assertEqual(out.getvalue().strip(), "3")
+
+    def test_large_output_through_chain_no_deadlock(self):
+        """More data than the pipe buffer: chaining must not deadlock."""
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        producer = [sys.executable, "-c", "for i in range(50000): print(i)"]
+        counter = [sys.executable, "-c", "import sys; print(sum(1 for _ in sys.stdin))"]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            ex.run_pipeline([producer, counter])
+        self.assertEqual(out.getvalue().strip(), "50000")
+
+    def test_chain_exit_code_is_last_stage(self):
+        """Pipeline exit code comes from the last stage, not a chained producer."""
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        ex.run_pipeline(
+            [
+                [sys.executable, "-c", "import sys; sys.exit(0)"],
+                [sys.executable, "-c", "import sys; sys.exit(3)"],
+            ]
+        )
+        self.assertEqual(ex._last_exit_code, 3)
+
+    def test_chain_unresolvable_last_stage_127(self):
+        """A chained producer feeding an unresolvable stage still reports 127."""
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            ex.run_pipeline(
+                [
+                    [sys.executable, "-c", "print('data')"],
+                    ["no_such_command_xyz_12345"],
+                ]
+            )
+        self.assertEqual(ex._last_exit_code, 127)
+        self.assertIn("no_such_command_xyz_12345", err.getvalue())
+
+
+class TestPwdEnvUpdate(unittest.TestCase):
+    """Regression: cd/pushd/popd keep $PWD in sync with the real cwd."""
+
+    def test_cd_updates_pwd(self):
+        start = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                run_builtin_command("cd", [tmpdir])
+                self.assertEqual(os.environ.get("PWD"), os.path.realpath(os.getcwd()))
+            finally:
+                os.chdir(start)
+                update_pwd_env()
+
+    def test_pushd_popd_update_pwd(self):
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        start = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                ex.run_command(["pushd", tmpdir])
+                self.assertEqual(os.environ.get("PWD"), os.path.realpath(os.getcwd()))
+                ex.run_command(["popd"])
+                self.assertEqual(os.environ.get("PWD"), os.path.realpath(os.getcwd()))
+            finally:
+                os.chdir(start)
+                update_pwd_env()
+
+
+class TestSelfDupRedirects(unittest.TestCase):
+    """Regression: self-duplicate redirects (>&1, 1>&1, 2>&2) are bash no-ops.
+
+    The old code warned "unsupported redirect: >&1" for every fd-dup form
+    that was not exactly 2>&1 or >&2. Bash accepts self-dups silently.
+    """
+
+    def test_self_dups_are_silent(self):
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            ex.run_command(
+                [sys.executable, "-c", "print('ok')"],
+                redirects=[(">&1", None)],
+            )
+            ex.run_command(
+                [sys.executable, "-c", "print('ok')"],
+                redirects=[("1>&1", None)],
+            )
+            ex.run_command(
+                [sys.executable, "-c", "print('ok')"],
+                redirects=[("2>&2", None)],
+            )
+        self.assertEqual(err.getvalue(), "")
+
+    def test_non_self_dups_still_warn(self):
+        ex = Executor()
+        ex.set_exit_callback(lambda code: None)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            ex.run_command(
+                [sys.executable, "-c", "print('ok')"],
+                redirects=[("1>&0", None)],
+            )
+        self.assertIn("unsupported redirect", err.getvalue())

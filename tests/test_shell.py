@@ -1800,3 +1800,133 @@ class TestCompletionFilePathPrefix(unittest.TestCase):
                 self.assertIn("sub/alpha.txt", comps)
             finally:
                 os.chdir(old)
+
+
+@unittest.skipIf(not hasattr(os, "fork"), "fork-based capture requires POSIX")
+class TestSubstitutionIsolation(unittest.TestCase):
+    """Regression (side-effect leaks): $( ) runs in a forked child (bash subshell).
+
+    The child inherits the namespace (so $(pwd), $vars and functions work),
+    but its mutations — cwd, aliases, os.environ, assignments — die with it,
+    and a failing line inside the substitution does not kill the outer shell.
+    """
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+        self.shell.executor.set_history_callback(self.shell.get_history)
+
+    def test_cd_inside_substitution_does_not_leak(self):
+        start = os.getcwd()
+        with tempfile.TemporaryDirectory() as d:
+            out, code = self.shell._run_and_capture(f"cd {d}; pwd")
+            self.assertEqual(code, 0)
+            self.assertIn(os.path.realpath(d), out)  # the child saw its own cd
+            self.assertEqual(os.getcwd(), start)  # the parent's cwd is untouched
+
+    def test_alias_inside_substitution_does_not_leak(self):
+        self.shell._eval("alias zzq_iso=echo ORIGINAL")
+        self.shell._run_and_capture("alias zzq_iso=echo CHILD")
+        self.assertEqual(
+            self.shell.executor.get_aliases().get("zzq_iso"), "echo ORIGINAL"
+        )
+
+    def test_assignment_inside_substitution_does_not_leak(self):
+        self.shell._run_and_capture("zzq_var = 41")
+        self.assertNotIn("zzq_var", self.shell.executor._get_namespace())
+
+    def test_substitution_sees_parent_namespace(self):
+        self.shell._eval("zzq_seen = 7")
+        out, code = self.shell._run_and_capture("echo $zzq_seen")
+        self.assertEqual(out.strip(), "7")
+        self.assertEqual(code, 0)
+
+    def test_exit_inside_substitution_contained(self):
+        out, code = self.shell._run_and_capture("exit 3")
+        self.assertEqual(code, 3)
+        self.assertTrue(self.shell._running)  # the REPL survives a captured exit
+
+    def test_failing_command_reports_once_and_keeps_shell(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out, code = self.shell._run_and_capture(
+                "echo a; /no_such_cmd_xyz_qqq; echo b"
+            )
+        self.assertEqual(out.strip(), "a\nb")  # bash (no set -e): keeps going
+        self.assertEqual(code, 0)  # the last command's status
+        self.assertEqual(err.getvalue().count("no_such_cmd_xyz_qqq"), 1)
+
+    def test_exception_inside_substitution_reported_once(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out, code = self.shell._run_and_capture("print(")
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err.getvalue().count("Error:"), 1)
+
+    def test_cd_then_substituted_cd_keeps_shell_cwd(self):
+        """Original bug: `cd d1; echo $(cd ..); pwd` — the inner cd used to
+        leak into the parent, so the outer pwd printed the wrong directory."""
+        start = os.getcwd()
+        with tempfile.TemporaryDirectory() as d:
+            sub = os.path.join(d, "inner")
+            os.mkdir(sub)
+            out, code = self.shell._run_and_capture(f"cd {sub}; echo $(cd ..); pwd")
+            self.assertEqual(code, 0)
+            lines = out.splitlines()
+            self.assertEqual(lines[0], "")  # echo $(cd ..) prints nothing
+            self.assertEqual(lines[1], os.path.realpath(sub))  # pwd is the inner dir
+            self.assertEqual(os.getcwd(), start)
+
+
+class TestSourceContinuesAfterErrors(unittest.TestCase):
+    """Regression (double report + abort): source reports each failing line
+    once (Error: …, $?=1) and keeps going, like bash and like run_script."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+        self.shell.executor.set_history_callback(self.shell.get_history)
+        self.shell.executor.set_source_callback(self.shell._run_file_in_current_shell)
+
+    def _write(self, d, name, content):
+        p = os.path.join(d, name)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(content)
+        return p
+
+    def test_error_reported_once_and_file_continues(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._write(d, "s.psh", "x = 1\nraise NameError('boom_xyz')\ny = 2\n")
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.shell._eval(f"source {p}")
+            self.assertEqual(err.getvalue().count("boom_xyz"), 1)  # reported once
+            self.assertIn("Error:", err.getvalue())
+            ns = self.shell.executor._get_namespace()
+            self.assertEqual(ns.get("x"), 1)
+            self.assertEqual(ns.get("y"), 2)  # continued past the failing line
+            # $? is the last evaluated line's status (y = 2 succeeded).
+            self.assertEqual(self.shell.executor._last_exit_code, 0)
+
+    def test_failing_last_line_sets_code_1(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._write(d, "bad.psh", "x = 1\nraise NameError('fin_xyz')\n")
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.shell._eval(f"source {p}")
+            self.assertEqual(self.shell.executor._last_exit_code, 1)
+
+    def test_missing_file_reported_once(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.shell._eval("source /no_such_xyz_file.psh")
+        self.assertEqual(err.getvalue().count("pyshell: source:"), 1)
+        self.assertIn("cannot read", err.getvalue())
+        self.assertEqual(self.shell.executor._last_exit_code, 1)
+
+    def test_empty_file_succeeds(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._write(d, "empty.psh", "")
+            self.shell._eval(f"source {p}")
+            self.assertEqual(self.shell.executor._last_exit_code, 0)
