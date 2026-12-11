@@ -292,6 +292,7 @@ class Executor:
         old_stdin = sys.stdin
         old_stdout = sys.stdout
         chunks: list[str] = []
+        new_stdin: Any = None
 
         def drain() -> None:
             try:
@@ -303,7 +304,10 @@ class Executor:
         reader = threading.Thread(target=drain, daemon=True)
         reader.start()
         if stdin_text is not None:
-            sys.stdin = io.TextIOWrapper(io.BytesIO(stdin_text.encode(enc)), encoding=enc)
+            new_stdin = io.TextIOWrapper(
+                io.BytesIO(stdin_text.encode(enc)), encoding=enc
+            )
+            sys.stdin = new_stdin
         sys.stdout = out_buf
         failed = False
         try:
@@ -323,6 +327,7 @@ class Executor:
             out_buf.close()
             sys.stdout = old_stdout
             sys.stdin = old_stdin
+            _close_stream(new_stdin)
             reader.join()
         return "" if failed else "".join(chunks)
 
@@ -339,10 +344,13 @@ class Executor:
                 Entries may be tokenizer Words carrying quote context, which
                 expansion honors (single-quoted words stay literal).
             redirects: Optional list of (op, path); applied before execution.
+                Builtins honor them too (bash: `pwd > f` writes f) — their
+                output is routed to the redirect targets.
             background: If True, run in background and add to jobs.
 
         Returns:
-            Output string for some builtins (e.g. pwd, dirs); None otherwise.
+            Output string for some builtins (e.g. pwd, dirs) when there is
+            no stdout redirect; None otherwise.
         """
         redirects = redirects or []
         if not argv:
@@ -369,6 +377,256 @@ class Executor:
         argv = expand_command_argv(argv, env)
         redirects = [(op, expand_redirect_path(path, env)) for op, path in redirects]
         name, args = argv[0], argv[1:]
+
+        if os.name == "nt" and name in ("cat", "echo"):
+            try:
+                out = run_cat(argv) if name == "cat" else run_echo(argv)
+            except OSError as e:
+                print(f"pyshell: {name}: {e}", file=sys.stderr)
+                self._set_exit_code(1)
+                return None
+            try:
+                stdout_f, stderr_f, stdin_f, _ = _apply_redirects(redirects)
+            except OSError as e:
+                _report_redirect_error(e)
+                self._set_exit_code(1)
+                return None
+            try:
+                if stdout_f is not None and stdout_f != sys.stdout:
+                    stdout_f.write(out)
+                else:
+                    self._set_exit_code(0)
+                    return out
+            finally:
+                if stdout_f is not None and stdout_f != sys.stdout:
+                    stdout_f.close()
+                if stderr_f is not None and stderr_f != sys.stderr:
+                    stderr_f.close()
+                if stdin_f is not None and stdin_f != sys.stdin:
+                    stdin_f.close()
+            self._set_exit_code(0)
+            return None
+        if os.name == "nt" and name in ("ls", "dir"):
+            try:
+                out = run_ls_dir(argv)
+            except OSError as e:
+                print(f"pyshell: {name}: {e}", file=sys.stderr)
+                self._set_exit_code(1)
+                return None
+            try:
+                stdout_f, stderr_f, stdin_f, _ = _apply_redirects(redirects)
+            except OSError as e:
+                _report_redirect_error(e)
+                self._set_exit_code(1)
+                return None
+            try:
+                if stdout_f is not None and stdout_f != sys.stdout:
+                    stdout_f.write(out)
+                    if not out.endswith("\n"):
+                        stdout_f.write("\n")
+                else:
+                    self._set_exit_code(0)
+                    return out
+            finally:
+                if stdout_f is not None and stdout_f != sys.stdout:
+                    stdout_f.close()
+                if stderr_f is not None and stderr_f != sys.stderr:
+                    stderr_f.close()
+                if stdin_f is not None and stdin_f != sys.stdin:
+                    stdin_f.close()
+            self._set_exit_code(0)
+            return None
+        # Windows ls/dir/cat/echo builtins wire their own redirects inline
+        # (above); every other builtin runs through redirect-aware dispatch,
+        # so its output honors the command's redirects (bash: `pwd > f`
+        # writes f). `history` without a history callback falls through to
+        # external resolution (there is nothing to list).
+        if (name in BUILTIN_NAMES or name == ".") and not (
+            name == "history" and self._history_callback is None
+        ):
+            return self._run_builtin_with_redirects(name, argv, args, redirects)
+        argv = resolve_command_argv(argv)
+        if argv is None:
+            self._set_exit_code(127)
+            print(f"pyshell: command not found: {name}", file=sys.stderr)
+            return None
+        try:
+            stdout_f, stderr_f, stdin_f, stderr_to_stdout = _apply_redirects(redirects)
+        except OSError as e:
+            _report_redirect_error(e)
+            self._set_exit_code(1)
+            return None
+        try:
+            if background:
+                # Background job: on Unix, keep in same session but its own process group
+                # (preexec_fn=_child_own_process_group) so fg/bg and signals work.
+                # On Windows, CREATE_NEW_PROCESS_GROUP isolates the job from
+                # the console's Ctrl+C events (start_new_session is
+                # POSIX-only and silently ignored there).
+                # Output goes where the shell's would (bash prints background
+                # output on the terminal); only a fileno-less capture pipe
+                # degrades to discard, like _run_pipeline_background.
+                if stdout_f is not None:
+                    bg_stdout: Any = stdout_f
+                elif _has_fileno(sys.stdout):
+                    bg_stdout = sys.stdout
+                else:
+                    bg_stdout = subprocess.DEVNULL
+                popen_kwargs: dict[str, Any] = {
+                    "args": argv,
+                    "shell": False,
+                    "env": subprocess_env(),
+                    "stdout": bg_stdout,
+                    "stderr": stderr_f if not stderr_to_stdout else subprocess.STDOUT,
+                    "stdin": stdin_f or subprocess.DEVNULL,
+                    "text": True,
+                }
+                if os.name != "nt":
+                    popen_kwargs["preexec_fn"] = _child_own_process_group
+                else:
+                    popen_kwargs["creationflags"] = (
+                        subprocess.CREATE_NEW_PROCESS_GROUP
+                    )
+                proc = subprocess.Popen(**popen_kwargs)  # type: ignore[arg-type]
+                job_id = self._next_job_id
+                self._next_job_id += 1
+                job = {"id": job_id, "procs": [proc], "cmd": " ".join(argv)}
+                if os.name != "nt":
+                    job["pgid"] = proc.pid
+                self._jobs.append(job)
+                # bash prints job notices on stderr so they never pollute
+                # captured stdout ($(cmd &) stays empty).
+                print(f"[{job_id}] {proc.pid}", file=sys.stderr)
+                self._set_exit_code(0)
+                return None
+            out_target = stdout_f or sys.stdout
+            err_target = stderr_f if not stderr_to_stdout else sys.stderr
+            use_pipe_stdout = stdout_f is None and not _has_fileno(sys.stdout)
+            use_pipe_stderr = (
+                not stderr_to_stdout
+                and (stderr_f is None and not _has_fileno(sys.stderr))
+            )
+            if (
+                _job_control_available()
+                and not use_pipe_stdout
+                and not use_pipe_stderr
+            ):
+                _, self._next_job_id = _run_foreground_with_job_control(
+                    argv,
+                    stdout_f,
+                    stderr_f,
+                    stdin_f,
+                    stderr_to_stdout,
+                    self._set_exit_code,
+                    self._jobs,
+                    self._next_job_id,
+                )
+                return None
+            try:
+                proc = subprocess.run(
+                    argv,
+                    shell=False,
+                    env=subprocess_env(),
+                    stdout=subprocess.PIPE if use_pipe_stdout else out_target,
+                    stderr=subprocess.STDOUT if stderr_to_stdout else (
+                        subprocess.PIPE if use_pipe_stderr else err_target
+                    ),
+                    stdin=stdin_f or _safe_stdin(),
+                    text=True,
+                )
+                if use_pipe_stdout and proc.stdout:
+                    sys.stdout.write(proc.stdout)
+                if use_pipe_stderr and proc.stderr:
+                    sys.stderr.write(proc.stderr)
+                self._set_exit_code(proc.returncode if proc.returncode is not None else 0)
+            except KeyboardInterrupt:
+                self._set_exit_code(130)
+                raise
+        except FileNotFoundError:
+            self._set_exit_code(127)
+            print(f"pyshell: command not found: {name}", file=sys.stderr)
+            return None
+        except PermissionError:
+            self._set_exit_code(126)
+            print(f"pyshell: permission denied: {name}", file=sys.stderr)
+            return None
+        finally:
+            if stdout_f is not None and stdout_f != sys.stdout:
+                stdout_f.close()
+            if stderr_f is not None and stderr_f != sys.stderr:
+                stderr_f.close()
+            if stdin_f is not None and stdin_f != sys.stdin:
+                stdin_f.close()
+        return None
+
+    def _run_builtin_with_redirects(
+        self, name: str, argv: list[str], args: list[str], redirects: Redirects
+    ) -> Any:
+        """Run a builtin with its redirects honored (bash: `pwd > f` writes f).
+
+        Opens the redirect targets and points sys.stdout / sys.stderr /
+        sys.stdin at them for the duration of the builtin, then restores and
+        closes them. Output the builtin *returns* (pwd, dirs, `cd -`) is
+        written to a stdout redirect target (newline-terminated like print);
+        with no stdout redirect it is returned to the caller for printing,
+        preserving the existing contract.
+
+        Args:
+            name: Builtin command name.
+            argv: Full command vector (name + args), already expanded.
+            args: argv[1:], already expanded.
+            redirects: Expanded (op, target) redirect list.
+
+        Returns:
+            The builtin's output string when it returns output and there is
+            no stdout redirect; None otherwise.
+        """
+        try:
+            stdout_f, stderr_f, stdin_f, stderr_to_stdout = _apply_redirects(redirects)
+        except OSError as e:
+            _report_redirect_error(e)
+            self._set_exit_code(1)
+            return None
+        old_stdout, old_stderr, old_stdin = sys.stdout, sys.stderr, sys.stdin
+        if stdout_f is not None:
+            sys.stdout = stdout_f
+        if stderr_to_stdout:
+            sys.stderr = stdout_f if stdout_f is not None else old_stdout
+        elif stderr_f is not None:
+            sys.stderr = stderr_f
+        if stdin_f is not None:
+            sys.stdin = stdin_f
+        try:
+            result = self._run_builtin_dispatch(name, argv, args)
+            if isinstance(result, str) and stdout_f is not None:
+                try:
+                    stdout_f.write(result if result.endswith("\n") else result + "\n")
+                except OSError:
+                    pass
+                result = None
+        finally:
+            sys.stdout, sys.stderr, sys.stdin = old_stdout, old_stderr, old_stdin
+            for f in (stdout_f, stderr_f, stdin_f):
+                _close_stream(f)
+        return result
+
+    def _run_builtin_dispatch(self, name: str, argv: list[str], args: list[str]) -> Any:
+        """Run one builtin's handler; return its output string or None.
+
+        Handlers print to sys.stdout/sys.stderr and set the exit code
+        themselves; output-producing builtins (pwd, dirs, `cd -`) return a
+        string for the caller to route or print. `exit` raises SystemExit,
+        which propagates to the caller. Only gated names reach here (see
+        run_command): BUILTIN_NAMES, ".", and history-with-callback.
+
+        Args:
+            name: Builtin command name.
+            argv: Full command vector (name + args), already expanded.
+            args: argv[1:], already expanded.
+
+        Returns:
+            Output string (the caller prints or routes it), or None.
+        """
         if name == "type":
             if not args:
                 print("type: missing argument", file=sys.stderr)
@@ -466,8 +724,10 @@ class Executor:
         if name == "pushd":
             cwd = os.getcwd()
             if args:
-                path = expand_command_argv([" ".join(args)], self._get_namespace())[0]
-                path = os.path.expanduser(path)
+                # Args arrive already expanded (run_command expanded them
+                # once, quote-aware); re-expanding here would mangle a
+                # single-quoted '$' or glob character in the path.
+                path = os.path.expanduser(" ".join(args))
                 if not os.path.isdir(path):
                     print(f"pyshell: pushd: {path}: Not a directory", file=sys.stderr)
                     self._set_exit_code(1)
@@ -520,64 +780,6 @@ class Executor:
             else:
                 self._set_exit_code(0)
             return None
-        if os.name == "nt" and name in ("cat", "echo"):
-            try:
-                out = run_cat(argv) if name == "cat" else run_echo(argv)
-            except OSError as e:
-                print(f"pyshell: {name}: {e}", file=sys.stderr)
-                self._set_exit_code(1)
-                return None
-            try:
-                stdout_f, stderr_f, stdin_f, _ = _apply_redirects(redirects)
-            except OSError as e:
-                _report_redirect_error(e)
-                self._set_exit_code(1)
-                return None
-            try:
-                if stdout_f is not None and stdout_f != sys.stdout:
-                    stdout_f.write(out)
-                else:
-                    self._set_exit_code(0)
-                    return out
-            finally:
-                if stdout_f is not None and stdout_f != sys.stdout:
-                    stdout_f.close()
-                if stderr_f is not None and stderr_f != sys.stderr:
-                    stderr_f.close()
-                if stdin_f is not None and stdin_f != sys.stdin:
-                    stdin_f.close()
-            self._set_exit_code(0)
-            return None
-        if os.name == "nt" and name in ("ls", "dir"):
-            try:
-                out = run_ls_dir(argv)
-            except OSError as e:
-                print(f"pyshell: {name}: {e}", file=sys.stderr)
-                self._set_exit_code(1)
-                return None
-            try:
-                stdout_f, stderr_f, stdin_f, _ = _apply_redirects(redirects)
-            except OSError as e:
-                _report_redirect_error(e)
-                self._set_exit_code(1)
-                return None
-            try:
-                if stdout_f is not None and stdout_f != sys.stdout:
-                    stdout_f.write(out)
-                    if not out.endswith("\n"):
-                        stdout_f.write("\n")
-                else:
-                    self._set_exit_code(0)
-                    return out
-            finally:
-                if stdout_f is not None and stdout_f != sys.stdout:
-                    stdout_f.close()
-                if stderr_f is not None and stderr_f != sys.stderr:
-                    stderr_f.close()
-                if stdin_f is not None and stdin_f != sys.stdin:
-                    stdin_f.close()
-            self._set_exit_code(0)
-            return None
         try:
             result = run_builtin_command(name, args)
         except SystemExit:
@@ -600,112 +802,11 @@ class Executor:
             if result != "":
                 return result
             return None
-        argv = resolve_command_argv(argv)
-        if argv is None:
-            self._set_exit_code(127)
-            print(f"pyshell: command not found: {name}", file=sys.stderr)
-            return None
-        try:
-            stdout_f, stderr_f, stdin_f, stderr_to_stdout = _apply_redirects(redirects)
-        except OSError as e:
-            _report_redirect_error(e)
-            self._set_exit_code(1)
-            return None
-        try:
-            if background:
-                # Background job: on Unix, keep in same session but its own process group
-                # (preexec_fn=_child_own_process_group) so fg/bg and signals work.
-                # On Windows, use start_new_session for isolation (no job control).
-                # Output goes where the shell's would (bash prints background
-                # output on the terminal); only a fileno-less capture pipe
-                # degrades to discard, like _run_pipeline_background.
-                if stdout_f is not None:
-                    bg_stdout: Any = stdout_f
-                elif _has_fileno(sys.stdout):
-                    bg_stdout = sys.stdout
-                else:
-                    bg_stdout = subprocess.DEVNULL
-                popen_kwargs: dict[str, Any] = {
-                    "args": argv,
-                    "shell": False,
-                    "env": subprocess_env(),
-                    "stdout": bg_stdout,
-                    "stderr": stderr_f if not stderr_to_stdout else subprocess.STDOUT,
-                    "stdin": stdin_f or subprocess.DEVNULL,
-                    "text": True,
-                }
-                if os.name != "nt":
-                    popen_kwargs["preexec_fn"] = _child_own_process_group
-                else:
-                    popen_kwargs["start_new_session"] = True
-                proc = subprocess.Popen(**popen_kwargs)  # type: ignore[arg-type]
-                job_id = self._next_job_id
-                self._next_job_id += 1
-                job = {"id": job_id, "procs": [proc], "cmd": " ".join(argv)}
-                if os.name != "nt":
-                    job["pgid"] = proc.pid
-                self._jobs.append(job)
-                print(f"[{job_id}] {proc.pid}")
-                self._set_exit_code(0)
-                return None
-            out_target = stdout_f or sys.stdout
-            err_target = stderr_f if not stderr_to_stdout else sys.stderr
-            use_pipe_stdout = stdout_f is None and not _has_fileno(sys.stdout)
-            use_pipe_stderr = (
-                not stderr_to_stdout
-                and (stderr_f is None and not _has_fileno(sys.stderr))
-            )
-            if (
-                _job_control_available()
-                and not use_pipe_stdout
-                and not use_pipe_stderr
-            ):
-                _, self._next_job_id = _run_foreground_with_job_control(
-                    argv,
-                    stdout_f,
-                    stderr_f,
-                    stdin_f,
-                    stderr_to_stdout,
-                    self._set_exit_code,
-                    self._jobs,
-                    self._next_job_id,
-                )
-                return None
-            try:
-                proc = subprocess.run(
-                    argv,
-                    shell=False,
-                    env=subprocess_env(),
-                    stdout=subprocess.PIPE if use_pipe_stdout else out_target,
-                    stderr=subprocess.STDOUT if stderr_to_stdout else (
-                        subprocess.PIPE if use_pipe_stderr else err_target
-                    ),
-                    stdin=stdin_f or _safe_stdin(),
-                    text=True,
-                )
-                if use_pipe_stdout and proc.stdout:
-                    sys.stdout.write(proc.stdout)
-                if use_pipe_stderr and proc.stderr:
-                    sys.stderr.write(proc.stderr)
-                self._set_exit_code(proc.returncode if proc.returncode is not None else 0)
-            except KeyboardInterrupt:
-                self._set_exit_code(130)
-                raise
-        except FileNotFoundError:
-            self._set_exit_code(127)
-            print(f"pyshell: command not found: {name}", file=sys.stderr)
-            return None
-        except PermissionError:
-            self._set_exit_code(126)
-            print(f"pyshell: permission denied: {name}", file=sys.stderr)
-            return None
-        finally:
-            if stdout_f is not None and stdout_f != sys.stdout:
-                stdout_f.close()
-            if stderr_f is not None and stderr_f != sys.stderr:
-                stderr_f.close()
-            if stdin_f is not None and stdin_f != sys.stdin:
-                stdin_f.close()
+
+        # Defensive: gated names are always handled above; an unknown
+        # name still reports and sets $? like an external miss would.
+        self._set_exit_code(127)
+        print(f"pyshell: command not found: {name}", file=sys.stderr)
         return None
 
     def run_pipeline(
@@ -715,6 +816,7 @@ class Executor:
         background: bool = False,
         segment_sources: list[str] | None = None,
         segment_redirects: list[Redirects] | None = None,
+        segment_python: list[bool] | None = None,
     ) -> Any:
         """Run a pipeline.
 
@@ -736,6 +838,11 @@ class Executor:
             segment_sources: Original segment text per stage (enables Python stages).
             segment_redirects: Per-stage redirect lists; when given,
                 ``redirects`` is ignored.
+            segment_python: Caller's per-stage Python classification — the
+                shell passes its own dispatcher decision (``_wants_python``)
+                so a stage runs exactly like the same line standalone (a bare
+                namespace name is Python, not "command not found"). When
+                absent, stages are classified with ``parse_line``.
 
         Returns:
             Last command output or None.
@@ -748,11 +855,15 @@ class Executor:
             return self.run_command(segments[0], redirects=redirects, background=background)
         env = self._get_namespace()
         if background:
-            seg_texts = [
-                (segment_sources[i].strip() if segment_sources and i < len(segment_sources) else "")
-                for i in range(len(segments))
-            ]
-            if any(t and parse_line(t)[0] == "python" for t in seg_texts):
+            if segment_python is not None and len(segment_python) >= len(segments):
+                has_python_stage = any(segment_python)
+            else:
+                seg_texts = [
+                    (segment_sources[i].strip() if segment_sources and i < len(segment_sources) else "")
+                    for i in range(len(segments))
+                ]
+                has_python_stage = any(t and parse_line(t)[0] == "python" for t in seg_texts)
+            if has_python_stage:
                 print(
                     "pyshell: warning: background pipelines with Python stages run in the foreground",
                     file=sys.stderr,
@@ -783,7 +894,13 @@ class Executor:
                     self._set_exit_code(1)
                     return None
                 opened_streams.extend(f for f in (stdout_f, stderr_f, stdin_f) if f is not None)
-                if seg_text and parse_line(seg_text)[0] == "python":
+                if segment_python is not None and i < len(segment_python):
+                    is_python_stage = segment_python[i]
+                else:
+                    is_python_stage = (
+                        bool(seg_text) and parse_line(seg_text)[0] == "python"
+                    )
+                if is_python_stage:
                     last_stdout = self._run_python_pipeline_stage(
                         seg_text, last_stdout if i > 0 else None
                     )
@@ -1002,15 +1119,28 @@ class Executor:
         first = True
         code = 0
         for i, argv in enumerate(segments):
+            stage_redir = stage_redirects[i] if i < len(stage_redirects) else []
             if not argv:
+                _close_stream(prev_out)
+                prev_out = None
                 continue
             argv = expand_command_argv(argv, env)
             name = argv[0]
             if name in ("true", "false"):
-                # No-op stages need no process; keep the chain unbroken.
+                # No-op stages need no process; keep the chain unbroken and
+                # still create/truncate their redirect targets (bash:
+                # `true > f | cat &` creates f).
+                _close_stream(prev_out)
                 prev_out = subprocess.DEVNULL
+                try:
+                    no_op = _apply_redirects(stage_redir)
+                except OSError as e:
+                    _report_redirect_error(e)
+                    self._set_exit_code(1)
+                    return None
+                for f in no_op[:3]:
+                    _close_stream(f)
                 continue
-            stage_redir = stage_redirects[i] if i < len(stage_redirects) else []
             try:
                 stdout_f, stderr_f, stdin_f, stderr_to_stdout = _apply_redirects(stage_redir)
             except OSError as e:
@@ -1028,6 +1158,11 @@ class Executor:
                         # Degenerate capture (e.g. StringIO): no fd to hand the
                         # child; discard like run_command does for background.
                         proc_stdout = subprocess.DEVNULL
+                elif stdout_f is not None:
+                    # The stage's own stdout redirect consumes its output
+                    # (bash: `cmd > f | next` writes f). No pipe is created,
+                    # so the next stage reads EOF (DEVNULL stdin).
+                    proc_stdout = stdout_f
                 else:
                     proc_stdout = subprocess.PIPE
                 if stderr_to_stdout:
@@ -1048,6 +1183,8 @@ class Executor:
                 if resolved is None:
                     print(f"pyshell: command not found: {name}", file=sys.stderr)
                     code = 127
+                    _close_stream(prev_out)
+                    prev_out = None
                     break
                 kwargs: dict[str, Any] = {
                     "args": resolved,
@@ -1070,7 +1207,16 @@ class Executor:
                 procs.append(proc)
                 if os.name != "nt" and group_pid is None:
                     group_pid = proc.pid
-                prev_out = proc.stdout if not is_last else None
+                # The parent's copy of the previous stage's pipe read end:
+                # the child already holds its own dup, so close ours — an
+                # unread, never-closed read end leaks fds and blocks a writer
+                # forever when no child consumes it (`yes | true &`).
+                _close_stream(prev_out)
+                prev_out = (
+                    proc.stdout
+                    if (not is_last and proc_stdout is subprocess.PIPE)
+                    else None
+                )
                 first = False
             finally:
                 for f in (stdout_f, stderr_f, stdin_f):
@@ -1079,6 +1225,7 @@ class Executor:
                             f.close()
                         except OSError:
                             pass
+        _close_stream(prev_out)
         if procs:
             job_id = self._next_job_id
             self._next_job_id += 1
@@ -1090,9 +1237,21 @@ class Executor:
             if os.name != "nt":
                 job["pgid"] = group_pid
             self._jobs.append(job)
-            print(f"[{job_id}] {procs[0].pid}")
+            # bash prints job notices on stderr (they must not pollute
+            # captured stdout).
+            print(f"[{job_id}] {procs[0].pid}", file=sys.stderr)
         self._set_exit_code(code)
         return None
+
+
+def _close_stream(stream: Any) -> None:
+    """Close a pipe or file object if it is one; ignores None and DEVNULL."""
+    if stream is None or isinstance(stream, int):
+        return  # subprocess.DEVNULL is the int -3
+    try:
+        stream.close()
+    except OSError:
+        pass
 
 
 def _safe_stdin() -> Any:
@@ -1430,7 +1589,10 @@ def _run_foreground_with_job_control(
                 finally:
                     if old_sigttou is not None:
                         signal.signal(signal.SIGTTOU, old_sigttou)
-                print(f"[{job_id}]+  Stopped                 {' '.join(argv)}")
+                print(
+                    f"[{job_id}]+  Stopped                 {' '.join(argv)}",
+                    file=sys.stderr,
+                )
                 set_exit_code(128 + signal.SIGTSTP)  # e.g. 146 (macOS) / 148 (Linux)
                 return (True, next_job_id)
             if os.WIFEXITED(status):
@@ -1526,7 +1688,10 @@ def _run_builtin_fg(jobs: list, set_exit_code: Any, job_spec: str | None = None)
                     # stable order (append would move the job to the end).
                     jobs.insert(min(idx, len(jobs)), job)
                     _restore_terminal_to_shell(tty_fd, shell_pgrp)
-                    print(f"[{job['id']}]+  Stopped                 {job.get('cmd', '')}")
+                    print(
+                        f"[{job['id']}]+  Stopped                 {job.get('cmd', '')}",
+                        file=sys.stderr,
+                    )
                     set_exit_code(128 + signal.SIGTSTP)
                     return
                 if os.WIFEXITED(status):

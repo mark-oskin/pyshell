@@ -643,7 +643,8 @@ class TestBackgroundPipeline(unittest.TestCase):
         ex.set_exit_callback(lambda code: None)
         py = sys.executable
         out = io.StringIO()
-        with redirect_stdout(out):
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
             ex.run_pipeline(
                 [
                     [py, "-c", "print('a')"],
@@ -655,7 +656,10 @@ class TestBackgroundPipeline(unittest.TestCase):
         job = ex._jobs[0]
         self.assertEqual(len(job["procs"]), 2)
         self.assertEqual(ex._last_exit_code, 0)
-        self.assertIn("[1]", out.getvalue())  # job announcement
+        # Job announcements go to stderr (bash-style) so they never
+        # pollute captured stdout.
+        self.assertIn("[1]", err.getvalue())
+        self.assertNotIn("[1]", out.getvalue())
         ex.run_command(["fg"])
         self.assertEqual(ex._jobs, [])
 
@@ -827,6 +831,95 @@ class TestRedirectsMisc(unittest.TestCase):
             self.assertTrue(callable(ns["cd"]))
 
 
+class TestBuiltinRedirects(unittest.TestCase):
+    """Builtins honor the command's redirects (bash: `pwd > f` writes f)."""
+
+    def setUp(self):
+        self.ex = Executor()
+        self.ex.set_exit_callback(lambda code: None)
+
+    def test_pwd_redirect_writes_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "p.txt")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.ex.run_command(["pwd"], redirects=[(">", path)])
+            self.assertEqual(self.ex._last_exit_code, 0)
+            self.assertEqual(out.getvalue(), "")  # nothing leaks to the terminal
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), os.getcwd() + "\n")
+
+    def test_env_redirect_writes_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "e.txt")
+            out = io.StringIO()
+            with unittest.mock.patch.dict(os.environ, {"PSHELL_REDICTEST": "v1"}):
+                with redirect_stdout(out):
+                    self.ex.run_command(["env"], redirects=[(">", path)])
+            self.assertEqual(self.ex._last_exit_code, 0)
+            self.assertEqual(out.getvalue(), "")
+            with open(path, encoding="utf-8") as f:
+                self.assertIn("PSHELL_REDICTEST=v1\n", f.read())
+
+    def test_dirs_redirect_writes_file(self):
+        start = os.getcwd()
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "dirs.txt")
+            out = io.StringIO()
+            try:
+                with redirect_stdout(out):
+                    self.ex.run_command(["pushd", d])
+                self.ex.run_command(["dirs"], redirects=[(">", path)])
+                self.assertEqual(out.getvalue(), "")
+                with open(path, encoding="utf-8") as f:
+                    content = f.read()
+                self.assertIn(os.path.realpath(d), content)
+                self.assertTrue(content.endswith("\n"))
+            finally:
+                if os.getcwd() != start:
+                    os.chdir(start)
+                self.ex._dir_stack.clear()
+
+    def test_true_redirect_creates_empty_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "t.txt")
+            with redirect_stdout(io.StringIO()):
+                self.ex.run_command(["true"], redirects=[(">", path)])
+            self.assertEqual(self.ex._last_exit_code, 0)
+            self.assertTrue(os.path.exists(path))
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "")
+
+    def test_type_not_found_goes_to_stderr_redirect(self):
+        with tempfile.TemporaryDirectory() as d:
+            err = os.path.join(d, "e.txt")
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                self.ex.run_command(
+                    ["type", "definitely_not_a_command_xyz"], redirects=[("2>", err)]
+                )
+            self.assertEqual(self.ex._last_exit_code, 1)
+            with open(err, encoding="utf-8") as f:
+                self.assertIn("not found", f.read())
+
+    def test_unwritable_target_exit_1(self):
+        with redirect_stderr(io.StringIO()):
+            self.ex.run_command(
+                ["pwd"], redirects=[(">", "/nonexistent_dir_xyz/p.txt")]
+            )
+        self.assertEqual(self.ex._last_exit_code, 1)
+
+    def test_exit_with_redirect(self):
+        """`exit` inside a redirect still raises SystemExit and creates the file."""
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "x.txt")
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    self.ex.run_command(["exit", "3"], redirects=[(">", path)])
+            self.assertEqual(cm.exception.code, 3)
+            self.assertTrue(os.path.exists(path))
+
+
 class TestPipelineRedirects(unittest.TestCase):
     """Redirects applied to pipelines (stdin to first, stdout/stderr from last)."""
 
@@ -994,6 +1087,54 @@ class TestBackgroundOutput(unittest.TestCase):
         with os.fdopen(rfd, "r", encoding="utf-8") as f:
             data = f.read()
         self.assertIn("bgpipe\n", data)
+
+    def test_background_pipeline_stage_redirect(self):
+        """Each background stage honors its own stdout redirect (bash:
+        `cmd > f | next` writes f; the next stage sees EOF)."""
+        py = sys.executable
+        with tempfile.TemporaryDirectory() as d:
+            f1 = os.path.join(d, "s1.txt")
+            f2 = os.path.join(d, "s2.txt")
+            self.ex.run_pipeline(
+                [
+                    [py, "-c", "print('hello')"],
+                    [py, "-c", "import sys; print('GOT' + repr(sys.stdin.read()))"],
+                ],
+                background=True,
+                segment_redirects=[[(">", f1)], [(">", f2)]],
+            )
+            for p in self.ex._jobs[0]["procs"]:
+                p.wait(timeout=10)
+            self.ex._jobs.clear()
+            with open(f1, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "hello\n")
+            with open(f2, encoding="utf-8") as f:
+                # Stage 1's redirect consumed its output: no pipe, so stage 2
+                # read EOF ("").
+                self.assertEqual(f.read(), "GOT''\n")
+
+    def test_background_pipeline_true_stage_creates_redirect_file(self):
+        """A `true` stage in a background pipeline still creates its redirect
+        target (bash: `true > f | cat &` creates f)."""
+        py = sys.executable
+        with tempfile.TemporaryDirectory() as d:
+            f1 = os.path.join(d, "s1.txt")
+            f2 = os.path.join(d, "s2.txt")
+            self.ex.run_pipeline(
+                [
+                    ["true"],
+                    [py, "-c", "import sys; sys.stdout.write(sys.stdin.read())"],
+                ],
+                background=True,
+                segment_redirects=[[(">", f1)], [(">", f2)]],
+            )
+            for p in self.ex._jobs[0]["procs"]:
+                p.wait(timeout=10)
+            self.ex._jobs.clear()
+            self.assertTrue(os.path.exists(f1))
+            self.assertTrue(os.path.exists(f2))
+            with open(f2, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "")
 
 
 class TestEnvRefresh(unittest.TestCase):

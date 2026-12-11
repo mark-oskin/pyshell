@@ -1465,6 +1465,73 @@ class TestPipelineStageFixes(unittest.TestCase):
             with open(fb) as f:
                 self.assertEqual(f.read().strip(), "two")
 
+    def test_exit_in_command_substitution_keeps_shell_alive(self):
+        """`exit` inside $(...) ends only the substitution (bash).
+
+        Regression: SystemExit propagated out of _run_and_capture and
+        killed the whole shell, dropping the outer command's output.
+        """
+        out, _code = self.shell._run_and_capture("echo a $(exit 1)")
+        self.assertEqual(out.strip(), "a")
+        out2, code2 = self.shell._run_and_capture("echo alive")
+        self.assertEqual(out2.strip(), "alive")
+        self.assertEqual(code2, 0)
+
+    def test_pipeline_stage_uses_repl_dispatch(self):
+        """Pipeline stages classify Python with the same dispatcher the
+        REPL uses, not parse_line alone.
+
+        Regression: `x = 5` then `x | cat` ran stage 1 through
+        parse_line, which classified `x` as a command → "command not
+        found: x". The shell now passes segment_python so a bare
+        namespace name is a Python stage, exactly like the standalone line.
+        """
+        self.shell._eval("x = 5")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            _out, code = self.shell._run_and_capture("x | cat")
+        self.assertEqual(code, 0)
+        self.assertNotIn("not found", err.getvalue())
+
+
+class TestBuiltinRedirectEndToEnd(unittest.TestCase):
+    """Builtin redirects through the full shell path (_eval)."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+
+    def test_pwd_redirect_end_to_end(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "p.txt")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.shell._eval(f"pwd > {path}")
+            self.assertEqual(out.getvalue(), "")
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), os.getcwd() + "\n")
+
+    def test_pushd_quoted_dollar_path(self):
+        """pushd does not re-expand its already-expanded arguments.
+
+        Regression: run_command expanded args quote-aware once, then the
+        pushd handler expanded again, emptying a single-quoted '$dir'
+        component (pushd 'lit $dir' failed with "Not a directory").
+        """
+        start = os.getcwd()
+        with tempfile.TemporaryDirectory() as td:
+            lit = os.path.join(td, "lit $dir")
+            os.mkdir(lit)
+            try:
+                self.shell._eval(f"pushd '{lit}'")
+                self.assertEqual(self.shell.executor._last_exit_code, 0)
+                self.assertEqual(
+                    os.path.realpath(os.getcwd()), os.path.realpath(lit)
+                )
+            finally:
+                os.chdir(start)
+                self.shell.executor._dir_stack.clear()
+
 
 class TestPathLikeRouting(unittest.TestCase):
     """Arithmetic is Python; only real path-shaped words are commands."""

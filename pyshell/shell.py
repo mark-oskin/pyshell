@@ -21,7 +21,7 @@ from pyshell.parser import (
     _split_pipeline,
 )
 from pyshell.tokenizer import BACKGROUND, has_top_level_shell_op, is_operator
-from pyshell.executor import Executor, BUILTIN_NAMES
+from pyshell.executor import Executor, BUILTIN_NAMES, _system_exit_code
 from pyshell.command_resolve import lookup_command
 
 # Characters that mark the first word of a line as Python syntax rather than
@@ -893,8 +893,17 @@ class Shell:
 
         reader = threading.Thread(target=drain, daemon=True)
         reader.start()
+        exit_code: int | None = None
         try:
-            result = self._eval(line.strip())
+            try:
+                result = self._eval(line.strip())
+            except SystemExit as e:
+                # `exit` inside a substitution ends only the subshell
+                # (bash: `echo a $(exit 1)` still prints "a" and keeps the
+                # shell alive); its code becomes this capture's status.
+                exit_code = _system_exit_code(e)
+                self.executor._set_exit_code(exit_code)
+                result = None
             # Builtins that *return* their output (pwd, dirs) instead of
             # printing it must still land in the capture — bash's $(pwd).
             # Commands that already printed return "" or None, so this never
@@ -905,7 +914,10 @@ class Shell:
             write_pipe.close()
             sys.stdout = old_stdout
         reader.join()
-        return ("".join(chunks), self.executor._last_exit_code)
+        return (
+            "".join(chunks),
+            exit_code if exit_code is not None else self.executor._last_exit_code,
+        )
 
     def _expand_command_substitution(self, line: str, depth: int = 0) -> str:
         """Replace $(...) and `...` with command output, respecting quotes.
@@ -1144,6 +1156,11 @@ class Shell:
                     background=background,
                     segment_sources=segments,
                     segment_redirects=[p[1] for p in parsed],
+                    # Classify stages with the same AST-aware dispatch the
+                    # REPL uses, so a variable (`x = 5` then `x | cat`) or a
+                    # bare-name call is a Python stage here too — parse_line
+                    # alone would misclassify it as an external command.
+                    segment_python=[self._wants_python(seg) for seg in segments],
                 )
         if not words:
             if not redirects:
