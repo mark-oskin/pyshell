@@ -1930,3 +1930,123 @@ class TestSourceContinuesAfterErrors(unittest.TestCase):
             p = self._write(d, "empty.psh", "")
             self.shell._eval(f"source {p}")
             self.assertEqual(self.shell.executor._last_exit_code, 0)
+
+
+class TestCommandListContinuesAfterErrors(unittest.TestCase):
+    """Regression (list aborts on a raising segment): `echo a; nosuchword; echo b`
+    used to skip `echo b` — the NameError propagated to the REPL and killed the
+    rest of the list. Bash (and the REPL loop) continues: the failing segment
+    reports once (Error: …, $?=1) and the list goes on. SystemExit still stops
+    everything (`exit`, and by extension Ctrl-C, is not a failed command)."""
+
+    def setUp(self):
+        self.shell = Shell()
+        self.shell.executor.set_exit_callback(lambda code: None)
+        self.shell.executor.set_history_callback(self.shell.get_history)
+
+    def test_raising_middle_segment_does_not_abort(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out, code = self.shell._run_and_capture(
+                "echo a; nosuchword_zzz_qq; echo b"
+            )
+        self.assertEqual(out.strip(), "a\nb")  # both neighbors ran
+        self.assertEqual(err.getvalue().count("Error:"), 1)  # reported once
+        self.assertIn("nosuchword_zzz_qq", err.getvalue())
+        self.assertEqual(code, 0)  # the last segment's status, as in bash
+
+    def test_failing_last_segment_sets_code_1(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out, code = self.shell._run_and_capture(
+                "echo a; nosuchword_zzz_qq"
+            )
+        self.assertEqual(out.strip(), "a")
+        self.assertEqual(err.getvalue().count("Error:"), 1)
+        self.assertEqual(code, 1)
+
+    def test_raising_python_segment_does_not_abort(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out, code = self.shell._run_and_capture(
+                "echo a; print(1/0); echo b"
+            )
+        self.assertEqual(out.strip(), "a\nb")
+        self.assertIn("division", err.getvalue())
+        self.assertEqual(code, 0)
+
+    def test_system_exit_propagates_through_list(self):
+        with redirect_stderr(io.StringIO()):
+            out, code = self.shell._run_and_capture(
+                "echo a; raise SystemExit(3); echo b"
+            )
+        self.assertEqual(code, 3)  # exit ends the line, not a failed segment
+        self.assertNotIn("b", out)
+
+
+class TestStartupConfigReportsErrors(unittest.TestCase):
+    """Regression (silently swallowed errors): .pyshellrc failures were
+    invisible (`except Exception: pass`). The rc now follows the `source`
+    contract: reported once on stderr, the file continues, and an unreadable
+    file is reported instead of skipped in silence."""
+
+    def _run_rc(self, content, wire_exit=False):
+        with tempfile.TemporaryDirectory() as d:
+            rc = os.path.join(d, ".pyshellrc")
+            with open(rc, "w", encoding="utf-8") as f:
+                f.write(content)
+            start_cwd = os.getcwd()
+            shell = Shell()
+            if wire_exit:
+                def _req_exit(code):
+                    raise SystemExit(code)
+                shell.executor.set_exit_callback(_req_exit)
+            else:
+                shell.executor.set_exit_callback(lambda code: None)
+            try:
+                os.chdir(d)
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    shell._run_startup_config()
+                return shell, err.getvalue()
+            finally:
+                os.chdir(start_cwd)
+
+    def test_error_reported_once_and_rc_continues(self):
+        shell, err = self._run_rc(
+            "zzq_a = 1\nraise NameError('boom_rc_zzz')\nzzq_b = 2\n"
+        )
+        self.assertEqual(err.count("boom_rc_zzz"), 1)  # reported once
+        ns = shell.executor._get_namespace()
+        self.assertEqual(ns.get("zzq_a"), 1)
+        self.assertEqual(ns.get("zzq_b"), 2)  # the file continued
+        # source contract: $? is the last evaluated line's code (zzq_b = 2)
+        self.assertEqual(shell.executor._last_exit_code, 0)
+
+    def test_unreadable_rc_reported(self):
+        if os.name == "nt":
+            self.skipTest("POSIX permissions")
+        if getattr(os, "geteuid", lambda: 1)() == 0:
+            self.skipTest("root ignores file permissions")
+        with tempfile.TemporaryDirectory() as d:
+            rc = os.path.join(d, ".pyshellrc")
+            with open(rc, "w", encoding="utf-8") as f:
+                f.write("zzq_x = 1\n")
+            os.chmod(rc, 0)
+            start_cwd = os.getcwd()
+            shell = Shell()
+            shell.executor.set_exit_callback(lambda code: None)
+            try:
+                os.chdir(d)
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    shell._run_startup_config()
+                self.assertIn("cannot read", err.getvalue())
+            finally:
+                os.chmod(rc, 0o644)
+                os.chdir(start_cwd)
+
+    def test_exit_in_rc_still_ends_shell(self):
+        with self.assertRaises(SystemExit) as cm:
+            self._run_rc("exit 7\n", wire_exit=True)
+        self.assertEqual(cm.exception.code, 7)

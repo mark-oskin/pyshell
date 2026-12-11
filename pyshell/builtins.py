@@ -199,7 +199,12 @@ def run_mkdir(argv: list[str]) -> bool:
             else:
                 os.mkdir(path)
         except OSError as e:
-            print(f"mkdir: {path}: {e}", file=sys.stderr)
+            # bash-style: plain strerror, not the raw errno repr
+            # (bash: mkdir: cannot create directory 'md': File exists).
+            print(
+                f"mkdir: cannot create directory '{path}': {e.strerror or e}",
+                file=sys.stderr,
+            )
             ok = False
     return ok
 

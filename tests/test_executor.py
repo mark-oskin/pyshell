@@ -1743,3 +1743,150 @@ class TestSelfDupRedirects(unittest.TestCase):
                 redirects=[("1>&0", None)],
             )
         self.assertIn("unsupported redirect", err.getvalue())
+
+
+class TestProcessGroupKwargs(unittest.TestCase):
+    """Regression (preexec_fn in a threaded process): CPython documents
+    preexec_fn as unsafe when the parent has other threads — and pyshell runs
+    drain/feed/writer threads for captures, pipelines, and here-strings.
+    3.11+ uses the native process_group parameter (setpgid in C in the child);
+    3.10 keeps the preexec_fn fallback."""
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups only")
+    def test_kwargs_mapping(self):
+        from pyshell.executor import _process_group_kwargs
+        kw = _process_group_kwargs(None)
+        self.assertEqual(len(kw), 1)
+        if sys.version_info >= (3, 11):
+            self.assertEqual(kw, {"process_group": 0})
+        else:
+            self.assertIn("preexec_fn", kw)
+        kw = _process_group_kwargs(4321)
+        if sys.version_info >= (3, 11):
+            self.assertEqual(kw, {"process_group": 4321})
+        else:
+            self.assertIn("preexec_fn", kw)
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups only")
+    def test_child_leads_own_group(self):
+        from pyshell.executor import _process_group_kwargs
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import os; print(os.getpgid(0), end='')"],
+            stdout=subprocess.PIPE, text=True,
+            **_process_group_kwargs(None),
+        )
+        try:
+            out, _ = proc.communicate(timeout=20)
+            self.assertEqual(int(out.strip()), proc.pid)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups only")
+    def test_later_child_joins_first_group(self):
+        from pyshell.executor import _process_group_kwargs
+        first = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            **_process_group_kwargs(None),
+        )
+        try:
+            second = subprocess.Popen(
+                [sys.executable, "-c", "import os; print(os.getpgid(0), end='')"],
+                stdout=subprocess.PIPE, text=True,
+                **_process_group_kwargs(first.pid),
+            )
+            try:
+                out, _ = second.communicate(timeout=20)
+                self.assertEqual(int(out.strip()), first.pid)
+            finally:
+                if second.poll() is None:
+                    second.kill()
+        finally:
+            first.kill()
+            first.wait(timeout=5)
+
+
+class TestAliasQueryForm(unittest.TestCase):
+    """Regression (silent no-op): `alias name` printed nothing even though the
+    help text promised the query form; bash prints the definition and exits 1
+    for a missing name. Several `a=1 b=2` definitions each take effect; the
+    joined unquoted form (`alias ll=ls -la`) still defines ll="ls -la"."""
+
+    def setUp(self):
+        self.ex = Executor()
+        self.ex.set_exit_callback(lambda code: None)
+
+    def test_query_prints_definition(self):
+        self.ex.run_command(["alias", "zzq=echo x"])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.ex.run_command(["alias", "zzq"])
+        self.assertEqual(out.getvalue().strip(), "zzq=echo x")
+        self.assertEqual(self.ex._last_exit_code, 0)
+
+    def test_query_missing_name_exits_1(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.ex.run_command(["alias", "zzq_nope"])
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(self.ex._last_exit_code, 1)
+
+    def test_multiple_definitions(self):
+        self.ex.run_command(["alias", "zzq_a=1", "zzq_b=2"])
+        self.assertEqual(self.ex._aliases.get("zzq_a"), "1")
+        self.assertEqual(self.ex._aliases.get("zzq_b"), "2")
+
+    def test_joined_definition_with_spaces(self):
+        self.ex.run_command(["alias", "ll=ls", "-la"])
+        self.assertEqual(self.ex._aliases.get("ll"), "ls -la")
+
+
+class TestMkdirErrorMessage(unittest.TestCase):
+    """Regression (raw errno repr): mkdir said `[Errno 17] File exists: 'md'`;
+    bash says `mkdir: cannot create directory 'md': File exists` — plain
+    strerror, like run_cat/run_ls_dir already do."""
+
+    def test_existing_directory_message(self):
+        from pyshell.builtins import run_mkdir
+        with tempfile.TemporaryDirectory() as d:
+            existing = os.path.join(d, "md")
+            os.mkdir(existing)
+            err = io.StringIO()
+            with redirect_stderr(err):
+                ok = run_mkdir(["mkdir", existing])
+            self.assertFalse(ok)
+            msg = err.getvalue()
+            self.assertIn("cannot create directory", msg)
+            self.assertIn("File exists", msg)
+            self.assertNotIn("[Errno", msg)
+
+
+class TestJobStatusVocabulary(unittest.TestCase):
+    """Regression (mixed vocabulary): the jobs table printed lowercase
+    'running'/'done' while prune notices said 'Done'/'Terminated'. User-facing
+    text now derives from one place (_job_display/_finished_state, bash-style
+    capitalized); the shell.jobs() API keeps its lowercase contract."""
+
+    def test_finished_state_words(self):
+        from pyshell.executor import _finished_state
+        self.assertEqual(_finished_state(0), "Done")
+        self.assertEqual(_finished_state(1), "Done")
+        self.assertEqual(_finished_state(-15), "Terminated")
+
+    def test_jobs_table_uses_capitalized_words(self):
+        from pyshell.executor import _run_builtin_jobs
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait(timeout=20)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            _run_builtin_jobs([{"id": 1, "procs": [proc], "cmd": "true"}])
+        self.assertIn("Done", buf.getvalue())
+
+    def test_running_job_shows_running(self):
+        from pyshell.executor import _job_display
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3)"])
+        try:
+            self.assertEqual(_job_display([proc], proc.pid), "Running")
+        finally:
+            proc.kill()
+            proc.wait(timeout=5)

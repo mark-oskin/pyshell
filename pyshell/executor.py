@@ -248,7 +248,7 @@ class Executor:
             if procs and all(p.poll() is not None for p in procs):
                 rc = procs[0].returncode
                 # bash distinguishes normal exit from death by signal.
-                state = "Terminated" if rc is not None and rc < 0 else "Done"
+                state = _finished_state(rc)
                 print(
                     f"[{j['id']}]  {state}                    {j.get('cmd', '')}",
                     file=sys.stderr,
@@ -531,8 +531,9 @@ class Executor:
             return None
         try:
             if background:
-                # Background job: on Unix, keep in same session but its own process group
-                # (preexec_fn=_child_own_process_group) so fg/bg and signals work.
+                # Background job: on Unix, keep in same session but its own process
+                # group (_process_group_kwargs — native process_group on 3.11+,
+                # preexec_fn only as the 3.10 fallback) so fg/bg and signals work.
                 # On Windows, CREATE_NEW_PROCESS_GROUP isolates the job from
                 # the console's Ctrl+C events (start_new_session is
                 # POSIX-only and silently ignored there).
@@ -555,7 +556,7 @@ class Executor:
                     "text": True,
                 }
                 if os.name != "nt":
-                    popen_kwargs["preexec_fn"] = _child_own_process_group
+                    popen_kwargs.update(_process_group_kwargs(None))
                 else:
                     popen_kwargs["creationflags"] = (
                         subprocess.CREATE_NEW_PROCESS_GROUP
@@ -759,11 +760,29 @@ class Executor:
             if not args:
                 for k, v in sorted(self._aliases.items()):
                     print(f"{k}={v}")
-            else:
-                rest = " ".join(args)
-                if "=" in rest:
-                    n, v = rest.split("=", 1)
+            elif all("=" in a for a in args):
+                # Several definitions: alias a=1 b=2 defines both (bash).
+                for a in args:
+                    n, v = a.split("=", 1)
                     self._aliases[n.strip()] = v.strip()
+            elif any("=" in a for a in args):
+                # Definition whose value contains spaces keeps the joined
+                # form: alias ll=ls -la defines ll="ls -la".
+                rest = " ".join(args)
+                n, v = rest.split("=", 1)
+                self._aliases[n.strip()] = v.strip()
+            else:
+                # Query form: alias name [name...] prints each definition;
+                # a missing name exits 1 (bash), like help with a bad topic.
+                missing = False
+                for a in args:
+                    v = self._aliases.get(a)
+                    if v is None:
+                        missing = True
+                    else:
+                        print(f"{a}={v}")
+                self._set_exit_code(1 if missing else 0)
+                return None
             self._set_exit_code(0)
             return None
         if name == "unalias":
@@ -1514,12 +1533,9 @@ class Executor:
                 }
                 if os.name != "nt":
                     # Every stage joins the job's group: the first stage
-                    # becomes its leader, later stages join it by pid.
-                    kwargs["preexec_fn"] = (
-                        _child_own_process_group
-                        if group_pid is None
-                        else _join_process_group(group_pid)
-                    )
+                    # becomes its leader, later stages join it by pid
+                    # (native process_group where available — no preexec_fn).
+                    kwargs.update(_process_group_kwargs(group_pid))
                 proc = subprocess.Popen(**kwargs)  # type: ignore[arg-type]
                 procs.append(proc)
                 if os.name != "nt" and group_pid is None:
@@ -1831,6 +1847,26 @@ def _job_status(procs: list, pid: int | None) -> str:
     return "running"  # first stage finished; later stages still going
 
 
+def _finished_state(rc: int | None) -> str:
+    """Bash-style notice word for a finished job: signal death vs normal exit."""
+    return "Terminated" if rc is not None and rc < 0 else "Done"
+
+
+def _job_display(procs: list, pid: int | None) -> str:
+    """User-facing job status word for the jobs table.
+
+    Two vocabularies by design: the shell.jobs() API and internal logic keep
+    the lowercase contract ('running'/'stopped'/'done', _job_status); user-
+    facing text uses bash's capitalized words ("Done"/"Terminated" for
+    finished jobs, "Running"/"Stopped" otherwise) so the jobs table and the
+    prune notices never disagree.
+    """
+    status = _job_status(procs, pid)
+    if status == "done":
+        return _finished_state(procs[0].returncode if procs else None)
+    return status.capitalize()
+
+
 def _find_job(jobs: list, spec: str | None) -> tuple[dict[str, Any] | None, int]:
     """Resolve job spec to (job, index). spec: None or '' = last; '%n' or 'n' = job id n. Index -1 if not found."""
     if not jobs:
@@ -1850,9 +1886,35 @@ def _find_job(jobs: list, spec: str | None) -> tuple[dict[str, Any] | None, int]
     return (None, -1)
 
 
+def _process_group_kwargs(pgid: int | None) -> dict[str, Any]:
+    """Popen kwargs placing the child in the job's process group (POSIX only).
+
+    ``pgid is None`` → the child leads a new group of its own (setpgid(0, 0));
+    otherwise the child joins the existing group ``pgid``. Python 3.11+ uses
+    the native ``process_group`` parameter — setpgid runs in C in the child,
+    avoiding ``preexec_fn``, which CPython documents as unsafe when the parent
+    has other threads (pyshell runs drain/feed/writer threads for captures,
+    pipelines, and here-strings). 3.10 falls back to preexec_fn (a bare
+    syscall; small risk window). Windows gets {} — callers pass
+    CREATE_NEW_PROCESS_GROUP there instead.
+    """
+    if os.name == "nt":
+        return {}
+    if sys.version_info >= (3, 11):
+        return {"process_group": 0 if pgid is None else pgid}
+    return {
+        "preexec_fn": _child_own_process_group if pgid is None
+        else _join_process_group(pgid)
+    }
+
+
 def _child_own_process_group() -> None:
     """Run in child before exec: put process in its own process group (same session).
     So the parent can tcsetpgrp(tty, pid) and Ctrl+Z goes to the child.
+
+    Python 3.10 fallback only — 3.11+ passes Popen(process_group=0), which
+    does the same setpgid in C in the child (preexec_fn is documented unsafe
+    in a threaded parent).
     """
     os.setpgid(0, 0)
 
@@ -1862,6 +1924,7 @@ def _join_process_group(pgid: int) -> Any:
 
     Used for background pipeline stages so every stage shares the job's
     process group (the first stage's pid) and fg/bg/kill act on the whole job.
+    Python 3.10 fallback only — 3.11+ passes Popen(process_group=pgid).
     """
     def _preexec() -> None:
         os.setpgid(0, pgid)
@@ -1900,7 +1963,9 @@ def _run_foreground_with_job_control(
     shell_pgrp = os.getpgrp()
     out_target = stdout_f or sys.stdout
     err_target = subprocess.STDOUT if stderr_to_stdout else (stderr_f or sys.stderr)
-    # Child runs _child_own_process_group before exec so it's in its own pg (same session).
+    # The child lands in its own process group (same session) so tcsetpgrp
+    # works and Ctrl+Z reaches the job (_process_group_kwargs: native
+    # process_group on 3.11+, preexec_fn only as the 3.10 fallback).
     proc = subprocess.Popen(
         argv,
         shell=False,
@@ -1909,7 +1974,7 @@ def _run_foreground_with_job_control(
         stderr=err_target,
         stdin=stdin_f or _safe_stdin(),
         text=True,
-        preexec_fn=_child_own_process_group if os.name != "nt" else None,
+        **_process_group_kwargs(None),
     )
     child_pgid = proc.pid
     old_sigttou = None
@@ -1993,7 +2058,7 @@ def _run_builtin_jobs(jobs: list) -> None:
     for j in jobs:
         procs = j.get("procs", [])
         pid = procs[0].pid if procs else "?"
-        status = _job_status(procs, procs[0].pid if procs else None)
+        status = _job_display(procs, procs[0].pid if procs else None)
         print(f"[{j['id']}] {pid} {status} {j.get('cmd', '')}")
 
 

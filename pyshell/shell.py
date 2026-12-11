@@ -496,24 +496,21 @@ class Shell:
             self.executor._set_exit_code(0)
 
     def _run_startup_config(self) -> None:
-        """Run .pyshellrc from cwd or home if present."""
+        """Run .pyshellrc from cwd or home if present.
+
+        Delegates to _run_file_in_current_shell so rc errors follow the same
+        contract as `source`: reported once (``Error: …`` on stderr, $?=1)
+        and the file continues — a broken rc line used to vanish silently.
+        An unreadable file is reported once; an explicit exit() still ends
+        the shell at startup (SystemExit propagates).
+        """
         for base in [os.getcwd(), os.path.expanduser("~")]:
             path = os.path.join(base, ".pyshellrc")
             if os.path.isfile(path):
                 try:
-                    with open(path, encoding="utf-8") as f:
-                        content = f.read()
-                except OSError:
-                    continue
-                for line in self._iter_script_lines(content):
-                    try:
-                        result = self._eval(line)
-                        if result is not None and result != "":
-                            print(result)
-                    except SystemExit:
-                        raise
-                    except Exception:
-                        pass
+                    self._run_file_in_current_shell(path)
+                except OSError as e:
+                    print(f"pyshell: {e}", file=sys.stderr)
                 break
 
     def _print_banner(self) -> None:
@@ -1543,14 +1540,26 @@ class Shell:
         terminated by `&` runs in the background, as in bash. Every segment's
         returned output is printed as it runs (bash); only the last result is
         returned for the caller to print. The exit code is that of the last
-        segment. Known limitation: a `&&`/`||` chain terminated by `&`
-        (``a && b &``) runs its chain in the foreground — backgrounding a
-        whole chain needs a forked subshell (see _run_shell_line).
+        segment. A segment that raises is reported once (``Error: …`` on
+        stderr, $?=1) and the list continues, as in bash and in the REPL loop
+        — SystemExit (``exit``) and Ctrl-C still stop everything. Known
+        limitation: a `&&`/`||` chain terminated by `&` (``a && b &``) runs
+        its chain in the foreground — backgrounding a whole chain needs a
+        forked subshell (see _run_shell_line).
         """
         segments = split_command_list(line)
         result = None
         for idx, (seg, terminator) in enumerate(segments):
-            result = self._eval_one(seg, background=(terminator == "&"))
+            try:
+                result = self._eval_one(seg, background=(terminator == "&"))
+            except Exception as e:
+                # A raising segment is a failed command: report once, set
+                # $?=1, keep going (bash and the REPL loop both continue;
+                # SystemExit/KeyboardInterrupt are BaseExceptions and
+                # propagate, so `exit` and Ctrl-C still stop the list).
+                print(f"Error: {e}", file=sys.stderr)
+                self.executor._set_exit_code(1)
+                result = None
             if idx < len(segments) - 1 and result is not None and result != "":
                 print(result)
         return result
